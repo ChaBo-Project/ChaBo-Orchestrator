@@ -112,3 +112,38 @@ def test_service_route_is_not_in_public_schema():
     app = FastAPI()
     app.include_router(build_managed_context_router(Graph(), key=KEY))
     assert "/internal/v1/managed-answer" not in app.openapi()["paths"]
+
+
+def test_configured_limits_override_defaults():
+    import configparser
+    from components.api.managed_context import ManagedContextLimits
+
+    config = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    config.read_string("[managed_context]\nmax_documents = 1\ndocument_id_pattern = ^doc-[0-9]+$\n")
+    limits = ManagedContextLimits.from_config(config)
+    assert limits.max_documents == 1 and limits.max_messages == 9
+
+    async def post(value):
+        app = FastAPI()
+        app.include_router(build_managed_context_router(Graph(), key=KEY, limits=limits))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.post("/internal/v1/managed-answer", json=value,
+                                     headers={"Authorization": "Bearer " + KEY})
+
+    doc = {"id": "doc-1", "ordinal": 0, "title": "Evidence", "content": "The silver award."}
+    base = {"messages": [{"role": "user", "content": "Which award?"}]}
+    assert run(post(dict(base, documents=[doc]))).status_code == 200
+    assert run(post(dict(base, documents=[doc, doc]))).status_code == 400
+    assert run(post(payload())).status_code == 400  # 32-hex id no longer matches
+
+
+def test_invalid_configured_limits_fail_at_startup():
+    import configparser
+    import pytest
+    from components.api.managed_context import ManagedContextLimits
+
+    for body in ("max_documents = 0", "max_documents = five", "document_id_pattern = ["):
+        config = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        config.read_string("[managed_context]\n" + body + "\n")
+        with pytest.raises(ValueError):
+            ManagedContextLimits.from_config(config)

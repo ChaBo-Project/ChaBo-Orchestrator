@@ -6,6 +6,7 @@ inject documents. No network retrieval credentials or human identity live here.
 import hmac
 import json
 import re
+from dataclasses import dataclass, fields
 
 from fastapi import APIRouter, HTTPException, Request
 from langchain_core.documents import Document
@@ -18,24 +19,65 @@ from components.orchestration.streaming import (
 )
 
 
-class ContextDocument(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    content: str = Field(min_length=1, max_length=8000)
-    title: str = Field(min_length=1, max_length=200)
-    id: str = Field(pattern=r"^[a-f0-9]{32}$")
-    ordinal: int = Field(ge=0, le=100000)
+@dataclass(frozen=True)
+class ManagedContextLimits:
+    """Request/response bounds. Defaults match the original backend contract."""
+    max_messages: int = 9
+    max_message_chars: int = 16000
+    max_messages_bytes: int = 24000
+    max_documents: int = 5
+    max_document_chars: int = 8000
+    max_title_chars: int = 200
+    max_documents_bytes: int = 24000
+    document_id_pattern: str = r"^[a-f0-9]{32}$"
+    max_body_bytes: int = 65536
+    max_answer_bytes: int = 16000
+    history_max_turns: int = 4
+    history_max_chars: int = 16000
+
+    @classmethod
+    def from_config(cls, config, section="managed_context"):
+        """Read optional [managed_context] keys; missing keys keep the defaults."""
+        values = {}
+        for f in fields(cls):
+            if not config.has_option(section, f.name):
+                continue
+            if f.type is str or f.type == "str":
+                value = config.get(section, f.name, raw=True).strip()
+                try:
+                    re.compile(value)
+                except re.error as e:
+                    raise ValueError(f"[{section}] {f.name} is not a valid regex: {e}") from None
+            else:
+                try:
+                    value = config.getint(section, f.name)
+                except ValueError:
+                    raise ValueError(f"[{section}] {f.name} must be an integer") from None
+                if value <= 0:
+                    raise ValueError(f"[{section}] {f.name} must be positive")
+            values[f.name] = value
+        return cls(**values)
 
 
-class HistoryMessage(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    role: str = Field(pattern=r"^(user|assistant)$")
-    content: str = Field(min_length=1, max_length=16000)
+def _request_model(limits):
+    class ContextDocument(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        content: str = Field(min_length=1, max_length=limits.max_document_chars)
+        title: str = Field(min_length=1, max_length=limits.max_title_chars)
+        id: str = Field(pattern=limits.document_id_pattern)
+        ordinal: int = Field(ge=0, le=100000)
 
+    class HistoryMessage(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        role: str = Field(pattern=r"^(user|assistant)$")
+        content: str = Field(min_length=1, max_length=limits.max_message_chars)
 
-class ContextRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    messages: list[HistoryMessage] = Field(min_length=1, max_length=9)
-    documents: list[ContextDocument] = Field(max_length=5)
+    class ContextRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        messages: list[HistoryMessage] = Field(min_length=1, max_length=limits.max_messages)
+        documents: list[ContextDocument] = Field(max_length=limits.max_documents)
+
+    return ContextRequest
 
 
 class StrictRenderer(MarkdownRenderer):
@@ -44,11 +86,13 @@ class StrictRenderer(MarkdownRenderer):
         raise HTTPException(503, "Generation service temporarily unavailable.")
 
 
-def build_managed_context_router(graph, *, key, blocklist=None,
+def build_managed_context_router(graph, *, key, limits=None, blocklist=None,
                                  blocklist_notice="[response withheld]",
                                  classification_config=None):
     if not re.fullmatch(r"[a-f0-9]{64}", key or ""):
         raise ValueError("Managed context requires a dedicated 256-bit key.")
+    limits = limits or ManagedContextLimits()
+    ContextRequest = _request_model(limits)
     router = APIRouter()
 
     @router.post("/internal/v1/managed-answer", include_in_schema=False)
@@ -59,7 +103,7 @@ def build_managed_context_router(graph, *, key, blocklist=None,
             raise HTTPException(401, "Service credential required.")
         raw = bytearray()
         async for chunk in request.stream():
-            if len(raw) + len(chunk) > 65536:
+            if len(raw) + len(chunk) > limits.max_body_bytes:
                 raise HTTPException(413, "Request too large.")
             raw.extend(chunk)
         try:
@@ -67,11 +111,12 @@ def build_managed_context_router(graph, *, key, blocklist=None,
         except (ValidationError, ValueError, UnicodeError):
             raise HTTPException(400, "Invalid managed context.") from None
         if (value.messages[-1].role != "user"
-                or sum(len(d.content.encode()) for d in value.documents) > 24000
-                or sum(len(m.content.encode()) for m in value.messages) > 24000):
+                or sum(len(d.content.encode()) for d in value.documents) > limits.max_documents_bytes
+                or sum(len(m.content.encode()) for m in value.messages) > limits.max_messages_bytes):
             raise HTTPException(400, "Invalid managed context.")
         messages = [m.model_dump() for m in value.messages]
-        query, context, user_history = prepare_conversation(messages, max_turns=4, max_chars=16000)
+        query, context, user_history = prepare_conversation(
+            messages, max_turns=limits.history_max_turns, max_chars=limits.history_max_chars)
         documents = [Document(page_content=d.content, metadata={
             "filename": d.title, "source": "managed:" + d.id,
             "artifact_id": d.id, "segment": d.ordinal,
@@ -86,7 +131,7 @@ def build_managed_context_router(graph, *, key, blocklist=None,
             make_output_classifier(classification_config), renderer,
         ):
             chunks.append(chunk)
-            if len("".join(chunks).encode()) > 16000:
+            if len("".join(chunks).encode()) > limits.max_answer_bytes:
                 raise HTTPException(503, "Generation exceeded response limit.")
         content = "".join(chunks)
         if not content.strip():

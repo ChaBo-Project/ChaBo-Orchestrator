@@ -8,10 +8,13 @@ An operator may set a dedicated 64-hex `MANAGED_CONTEXT_KEY` to register the pri
 `POST /internal/v1/managed-answer` adapter. Without it the route does not exist.
 Expose it only to the trusted backend coordinator, never directly to browsers.
 Requests require `Authorization: Bearer <MANAGED_CONTEXT_KEY>` and bounded JSON:
-`messages` (up to nine user/assistant messages, last role user) and `documents`
-(up to five `{id, ordinal, title, content}` objects). `id` is a 32-hex artifact ID;
-the body is limited to 64 KiB, document text to 24 KiB and history to 24 KiB.
-Unknown fields, system prompts and invalid credentials are rejected.
+`messages` (by default up to nine user/assistant messages, last role user) and
+`documents` (by default up to five `{id, ordinal, title, content}` objects). By
+default `id` is a 32-hex artifact ID, the body is limited to 64 KiB, document text
+to 24 KiB and history to 24 KiB. All limits are configurable under the optional
+`[managed_context]` section of `params.cfg` (or `params.override.cfg`); see the
+commented defaults there. Unknown fields, system prompts and invalid credentials
+are rejected.
 
 The backend must authorize the user/bot/collection and enforce document lifecycle
 before supplying context. The adapter passes documents into the existing graph
