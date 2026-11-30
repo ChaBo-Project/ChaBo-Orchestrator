@@ -96,8 +96,10 @@ collection = your_collection
 [retrieval]
 top_k = 20
 reranker_top_k = 5
-reranker_enabled = true    # false = skip the reranker, return top reranker_top_k in retrieval order
-hybrid_enabled = false     # dense + BM25 sparse, fused by Qdrant's weighted RRF (see below)
+# Set to false to skip reranking and keep the first reranker_top_k results in retrieval order.
+reranker_enabled = true
+# Set to true to combine dense and BM25 sparse retrieval.
+hybrid_enabled = false
 
 [generator]
 PROVIDER = huggingface
@@ -116,6 +118,23 @@ filterable_fields = project_id:str,year:int,tags:list
 MAX_TURNS = 3
 MAX_CHARS = 8000
 ```
+
+Put `#` comments on their own lines in `params.cfg` and `params.override.cfg`,
+as shown above. A `#` that follows a space starts a comment, so
+`key = value  # note` is read as `value`.
+
+If Qdrant is accessed through a Gradio gateway on Hugging Face Spaces, use
+`mode = gradio` and the full `https://` URL:
+
+```ini
+[qdrant]
+mode = gradio
+url = https://your-org-your-space.hf.space
+collection = your_collection
+```
+
+A bare hostname is rejected at startup: `gradio_client` would read it as a
+Hugging Face Space ID and fail with a 404.
 
 Hosted chat can opt into `PROVIDER = huggingface_router` using `HF_TOKEN`.
 This uses `https://router.huggingface.co/v1` and avoids the installed Hub SDK's
@@ -416,7 +435,7 @@ The `metadata` dict inside `payload` is where filterable fields live (see Metada
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | API information |
-| `/health` | GET | Health check |
+| `/health` | GET | Health check; also reports the running `version` and `commit` (`dev`/`unknown` outside a release image) |
 | `/docs` | GET | Interactive API documentation |
 | `/v1/chat/completions` | POST | OpenAI-compatible chat, streaming or single response |
 | `/v1/models` | GET | OpenAI-compatible model listing (frontend discovery) |
@@ -545,18 +564,8 @@ Runs each question through the full retriever pipeline, capturing both raw vecto
 **Stage 2 — LLM Judging** (`--mode batch`)
 Loads the retrieval results and uses the configured LLM to judge each retrieved document for relevance. Saves a judged report to `tests/eval/results/judged_eval_report.json`. Supports **checkpointing** — if interrupted, it resumes from where it left off.
 
-**Stage 3 — RAGAS** (`--mode ragas`)
-Runs the full pipeline end-to-end (retrieval + generation) and scores answer quality using [RAGAS](https://docs.ragas.io) metrics. Each run saves a timestamped JSON report to `tests/eval/results/` and appends a summary row to `tests/eval/results/ragas_history.csv` for tracking quality over time.
-
-### Setup
-
-```bash
-cd /path/to/chabo
-source chabo_env/bin/activate
-
-# For RAGAS mode only — install the extended dependencies
-pip install -r tests/eval/requirements-eval.txt
-```
+**Stage 3 — RAGAS** (separate CLI: `tests/eval/ragas/run_eval.py`)
+Sends each question to a running Orchestrator over HTTP (`/eval-query`), then scores the answers with [RAGAS](https://docs.ragas.io) metrics (faithfulness, context recall, context precision, factual correctness). Every run is saved in its own timestamped folder under `tests/eval/ragas/results/`, with a `summary.json`, and one row is appended to `runs.csv` for tracking quality over time. See [RAGAS evaluation](#ragas-evaluation-answer-quality) below.
 
 ### Define your test questions
 
@@ -572,7 +581,7 @@ Each entry supports the following fields:
 |-------|-------------|-------------|
 | `question` / `turns` | all modes | The query or conversation turns |
 | `expected_filters` | retrieval, batch, sample | Ground truth metadata filters |
-| `expected_answer` | ragas | Rough ground truth answer string |
+| `expected_answer`  | legacy | Rough ground truth answer string. Not read by the retrieval/batch/sample modes. RAGAS uses its own testset file, see below |
 | `expected_sources` | none (reserved) | List of `{filename, page}` dicts identifying the expected source document(s). Not currently read by any eval mode, including RAGAS — reserved for a future deterministic retrieval-hit check |
 
 These should be realistic queries representative of what actual users ask — curated with knowledge of your corpus. The examples below assume an **agriculture knowledge base**; replace them with questions and filter values relevant to your own domain:
@@ -609,8 +618,6 @@ safeguard_questions = [
 ]
 ```
 
-Cases with `expected_answer` still set to `TODO` are skipped automatically in RAGAS mode.
-
 > **Note:** `test_questions.py` is for automated scoring via LLM-as-judge (`eval.py`).
 > For manual qualitative spot-checks with categorised scenarios, use
 > `tests/health/test_rag_pipeline.py` instead — the two complement each other.
@@ -632,31 +639,64 @@ python tests/eval/eval.py --mode batch --filters
 
 # Quick sample run (first 2 questions only, useful for testing)
 python tests/eval/eval.py --mode sample
-
-# Stage 3: Full pipeline eval with RAGAS metrics
-python tests/eval/eval.py --mode ragas
-python tests/eval/eval.py --mode ragas --filters
 ```
 
 `--mode retrieval` is the default if no flag is provided.
 
 Results are saved to `tests/eval/results/` (gitignored). The `--filters` flag appends `_filtered` to all output filenames — compare `judged_eval_report.json` vs `judged_eval_report_filtered.json` to measure the impact of filtering on retrieval quality.
 
-### RAGAS configuration
+### RAGAS evaluation (answer quality)
 
-RAGAS mode uses a separate judge LLM configured in `params.cfg`'s `[ragas]` section — independent of the chatbot's generator's `[generator]` section, to avoid self-preference bias in scoring:
+RAGAS runs as a separate CLI that calls a running Orchestrator over HTTP. It has its own dependencies, so keep them out of the main venv:
+
+```bash
+python -m venv venv-eval
+source venv-eval/bin/activate        # Windows (Git Bash): source venv-eval/Scripts/activate
+python -m pip install -r tests/eval/ragas/requirements-eval.txt
+```
+
+The Orchestrator must expose `/eval-query`, which is only enabled when `EVAL_API_KEY` is set. Set the same token for the CLI, then run from the repo root:
+
+```bash
+python tests/eval/ragas/run_eval.py --endpoint http://localhost:7860 --testset path/to/questions.xlsx --limit 2
+```
+
+- The CLI is self-contained (it imports nothing from `src/`), so it can run from any folder.
+- `--endpoint` uses an already-running Orchestrator; `--instance-repo` starts a temporary container from a local instance repo instead.
+- `--limit N` runs only the first N cases (cheap dry run).
+- Output: a UTC-timestamped folder per run under `tests/eval/ragas/results/` (gitignored, override with `--out-dir`), containing the per-case results and `summary.json`. A row is appended to `runs.csv` in the same base folder for each run.
+- Versions: the eval tool ships with the Orchestrator and shares its version. Each run records the version and commit of the instance that answered (`instance_version`, `instance_commit`) and of the local eval-tool checkout (`eval_tool_version`, `eval_tool_commit`). If they differ, the CLI warns: check out the tag matching the instance (`chabo-rag-orchestrator-v<version>`) for comparable results.
+- Mixed runs: if responses report different instance versions or commits, or only some responses include that information, `manifest.json` and `runs.csv` mark `instance_mixed` as true. The run-level instance version and commit are reported as `unknown`; the CLI warns once and continues scoring.
+- A rejected token (401/404) stops the run before any judging cost.
+- `--endpoint` must be `https://`, except for `localhost`/`127.0.0.1`. Plain `http://` to another host is refused, because the eval token would travel unencrypted; `--allow-http` overrides this for a trusted private network.
+- For a private Hugging Face Space, set `HF_TOKEN`: it is sent as a Bearer header to `*.hf.space` hosts only.
+
+The judge LLM is configured in `tests/eval/ragas/eval.cfg` (`[ragas]` section). It is eval-only, so it lives next to the CLI and never ships in the image, and it is independent of `[generator]` to avoid self-preference bias in scoring. Every key can be overridden by an env var `RAGAS_<KEY>` (e.g. `RAGAS_JUDGE_MODEL`).
+
+| `JUDGE_PROVIDER` | Extra keys | API key (env var) |
+|---|---|---|
+| `azure` | `AZURE_ENDPOINT` (`https://<resource>.openai.azure.com/openai/v1/`) | `AZURE_API_KEY` |
+| `openai` | none | `OPENAI_API_KEY` |
+| `huggingface_router` | optional `INFERENCE_PROVIDER`, `ORGANIZATION` (same as `[generator]`) | `HF_TOKEN` |
+| `openai_compatible` | `BASE_URL` (e.g. a vLLM server), optional `API_KEY_ENV` | named by `API_KEY_ENV` (default `RAGAS_JUDGE_API_KEY`) |
+
+Use HTTPS for remote judges. OpenAI-compatible judges can use HTTP on
+loopback. For an unauthenticated judge on a private Docker network, set
+`RAGAS_ALLOW_HTTP_JUDGE_HOST` to its exact service name, such as `judge`,
+and use a URL such as `http://judge:8000/v1`. This exception is rejected
+if a judge API key is configured. The CLI's `--allow-http` flag only
+applies to the app being evaluated.
 
 ```ini
 [ragas]
-JUDGE_PROVIDER = your-provider        # openai, anthropic, cohere, azure, huggingface
-JUDGE_MODEL = your-model-name-or-url
-
-METRICS = faithfulness,answer_relevancy,context_recall,context_precision
+JUDGE_PROVIDER = huggingface_router
+JUDGE_MODEL = Qwen/Qwen3-235B-A22B-Instruct-2507
+INFERENCE_PROVIDER = auto
+JUDGE_MAX_TOKENS = 1024
+JUDGE_TEMPERATURE = 0.1
 ```
 
-Set the corresponding API key as an environment variable (e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). RAGAS metrics rely on the judge model's reasoning ability — use a capable model for reliable scores.
-
-Each run produces a timestamped JSON with per-question scores (e.g. `ragas_report_20260721_143022.json`) and appends a summary row to `ragas_history.csv` for tracking quality trends across releases and feature updates.
+RAGAS asks the judge for strict structured (JSON) output, so use a capable model, and an inference provider that supports tool calling / JSON output. Try a new judge with `--limit 2` first: cases it cannot score are reported as `scoring_error` in `cases.jsonl` and counted in `summary.json`.
 
 ### Filter Ground Truth Checking
 
