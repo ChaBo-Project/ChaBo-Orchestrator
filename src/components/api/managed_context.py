@@ -59,9 +59,9 @@ def build_managed_context_router(graph, *, key, blocklist=None,
             raise HTTPException(401, "Service credential required.")
         raw = bytearray()
         async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw) > 65536:
+            if len(raw) + len(chunk) > 65536:
                 raise HTTPException(413, "Request too large.")
+            raw.extend(chunk)
         try:
             value = ContextRequest.model_validate(json.loads(raw))
         except (ValidationError, ValueError, UnicodeError):

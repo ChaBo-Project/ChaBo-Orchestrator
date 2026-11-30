@@ -56,6 +56,7 @@ async def retrieve_node(
     # An empty result must stay empty: never search the instance's default corpus.
     if "supplied_documents" in state:
         documents = state["supplied_documents"]
+        mark_retrieval_outcome("ok" if documents else "empty", len(documents))
         return {"raw_documents": documents, "metadata": {
             **state.get("metadata", {}), "retrieval_success": True,
             "retrieval_duration": 0.0, "retrieval_provider": "supplied",
