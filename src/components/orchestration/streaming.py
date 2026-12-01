@@ -286,6 +286,7 @@ async def process_query_streaming(
     ingestor_context: str = None,
     session_type: str = "chatui",
     supplied_documents=None,
+    final_state: Optional[Dict[str, Any]] = None,
 ):
     """
     Process a query through the LangGraph workflow with streaming.
@@ -293,6 +294,10 @@ async def process_query_streaming(
     `ingestor_context` is already-chunked attachment text (from UIs that extract it themselves
     and send it on the chat request). `ingest_node` leaves it untouched when no raw
     `file_content` is supplied.
+
+    `final_state`: pass an empty dict to have it filled with the graph's final state
+    (raw_documents, metadata, guard_blocked, ...), for callers that need more than the
+    rendered stream (the eval route). Left as is when the graph fails before any state.
     """
     # This initial_state block is mirrored in components/api/eval_route.py -
     # keep both in sync if this shape changes.
@@ -324,10 +329,21 @@ async def process_query_streaming(
         initial_state["filename"] = filename
 
     try:
-        graph_stream = compiled_graph.astream(initial_state, stream_mode="custom")
+        # The "values" channel carries the full graph state after each step; only
+        # requested when the caller asked for it.
+        if final_state is None:
+            graph_stream = compiled_graph.astream(initial_state, stream_mode="custom")
+        else:
+            graph_stream = compiled_graph.astream(initial_state, stream_mode=["custom", "values"])
         # aclosing: if our consumer stops early, stop the graph (and its LLM call) too.
         async with aclosing(graph_stream):
             async for output in graph_stream:
+                if final_state is not None:
+                    mode, output = output
+                    if mode == "values":
+                        final_state.clear()
+                        final_state.update(output)
+                        continue
                 if output.get("event") == "data":
                     yield {"type": "data", "content": output["data"]}
                 elif output.get("event") == "filters_applied":
