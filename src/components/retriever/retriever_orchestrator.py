@@ -41,6 +41,10 @@ class QdrantSpaceNotReady(Exception):
     """The gradio Qdrant Space doesn't answer yet (e.g. still loading its collection)."""
 
 
+class RetrievalError(RuntimeError):
+    """Embedding or vector search failed, as opposed to a search that found nothing."""
+
+
 # Gradio mode: how often to re-check a Qdrant Space that isn't ready yet, how often to
 # warn while waiting, and the minimum gap between checks triggered by searches.
 HYBRID_RECHECK_SECONDS = 60
@@ -733,8 +737,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                         self.qdrant_url,
                         result.get("message", result),
                     )
-                    mark_retrieval_outcome("failed")
-                    return [], None, False
+                    raise RetrievalError("Qdrant search returned an error")
 
                 # Safeguard: if AND filter returns 0 results and multiple fields were applied,
                 # retry with the priority field only (first key in filters dict).
@@ -755,8 +758,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                             self.qdrant_url,
                             result.get("message", result),
                         )
-                        mark_retrieval_outcome("failed")
-                        return [], None, False
+                        raise RetrievalError("Qdrant search returned an error")
                     applied_filter = priority_filter
                     narrowed = True
                 logger.info(
@@ -768,6 +770,10 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                 )
                 return result, applied_filter, narrowed
 
+        except RetrievalError:
+            # An error result from the Space, already logged above.
+            mark_retrieval_outcome("failed")
+            raise
         except Exception as e:
             logger.error(
                 "Qdrant search failed: duration_s=%.3f "
@@ -780,7 +786,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
             )
             self._log_hybrid_error_hint()
             mark_retrieval_outcome("failed")
-            return [], None, False
+            raise RetrievalError(f"Qdrant search failed: {type(e).__name__}") from e
 
     # --- Qdrant Asynchronous search ---
     async def _asearch_qdrant(self, query_vector: List[float], filters: Dict = None, sparse_vector=None) -> tuple:
@@ -855,8 +861,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                         self.qdrant_url,
                         result.get("message", result),
                     )
-                    mark_retrieval_outcome("failed")
-                    return [], None, False
+                    raise RetrievalError("Qdrant search returned an error")
 
                 # Safeguard: if AND filter returns 0 results and multiple fields were applied,
                 # retry with the priority field only (first key in filters dict).
@@ -878,8 +883,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                             self.qdrant_url,
                             result.get("message", result),
                         )
-                        mark_retrieval_outcome("failed")
-                        return [], None, False
+                        raise RetrievalError("Qdrant search returned an error")
                     applied_filter = priority_filter
                     narrowed = True
                 logger.info(
@@ -891,6 +895,10 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                 )
                 return result, applied_filter, narrowed
 
+        except RetrievalError:
+            # An error result from the Space, already logged above.
+            mark_retrieval_outcome("failed")
+            raise
         except Exception as e:
             logger.error(
                 "Qdrant search failed: duration_s=%.3f "
@@ -903,7 +911,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
             )
             self._log_hybrid_error_hint()
             mark_retrieval_outcome("failed")
-            return [], None, False
+            raise RetrievalError(f"Qdrant search failed: {type(e).__name__}") from e
 
 
     # --- Reranking --- (normalized refactor of previous sync/async functions)
@@ -1049,7 +1057,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                 e,
             )
             mark_retrieval_outcome("failed")
-            return []
+            raise RetrievalError(f"Embedding failed: {type(e).__name__}") from e
 
         hybrid = self.hybrid_enabled and self._hybrid_active()
         sparse_vector = self._embed_sparse(query) if hybrid else None
@@ -1060,7 +1068,6 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
         )
         logger.debug(f"Candidate Results {candidate_results}")
         if not candidate_results:
-            # Also reached after a failed search, which is already recorded.
             logger.info(f"No documents retrieved for query: {query[:50]}...")
             mark_retrieval_outcome("empty")
             return []
@@ -1096,7 +1103,7 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
                 e,
             )
             mark_retrieval_outcome("failed")
-            return []
+            raise RetrievalError(f"Embedding failed: {type(e).__name__}") from e
 
         # A check while waiting for the Qdrant Space makes a network call: keep it off the loop
         hybrid = self.hybrid_enabled and (self.hybrid_ready or await asyncio.to_thread(self._hybrid_active))
@@ -1109,7 +1116,6 @@ class ChaBoHFEndpointRetriever(BaseRetriever):
         logger.debug(f"Candidate Results {candidate_results}")
 
         if not candidate_results:
-            # Also reached after a failed search, which is already recorded.
             logger.info(f"No documents retrieved for query: {query[:50]}...")
             mark_retrieval_outcome("empty")
             return []
