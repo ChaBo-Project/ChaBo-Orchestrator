@@ -16,8 +16,9 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from components.build_info import build_info
+from components.orchestration.renderers import BaseRenderer
 from components.orchestration.streaming import (
-    answer_withheld_by_guards, make_output_classifier, make_output_filter,
+    consume_stream, make_output_classifier, make_output_filter, process_query_streaming,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,34 @@ class EvalQueryResponse(BaseModel):
     instance: EvalInstanceInfo = Field(default_factory=lambda: EvalInstanceInfo(**build_info()))
 
 
+class EvalRenderer(BaseRenderer):
+    """Collects the stream for one eval answer instead of putting anything on the wire."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: List[str] = []
+        self.withheld = False  # an output guard replaced the answer with its notice
+        self.error_message: Optional[str] = None
+
+    def text(self, chunk: str) -> Optional[str]:
+        self.parts.append(chunk)
+        return None
+
+    def notice(self, message: str) -> Optional[str]:
+        self.withheld = True
+        return None
+
+    def footnote(self, filters: Dict[str, Any], narrowed: bool) -> Optional[str]:
+        return None
+
+    def sources(self, sources_collected) -> Optional[str]:
+        return None
+
+    def error(self, message: str) -> Optional[str]:
+        self.error_message = message or "graph emitted an error event"
+        return None
+
+
 def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response withheld]",
                       classification_config=None):
     if not key:
@@ -64,56 +93,34 @@ def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response
         - "blocked": the input guard blocked the question before retrieval ran, or the output
           guards (blocklist/classifier) would have withheld the answer.
 
-        Listens on both the "custom" channel (carries the citation-cleaned final answer, same
-        text a user sees) and the "values" channel (carries the final graph state - the only
-        place raw_documents and internal flags like retrieval_success/guard_blocked live;
-        production's process_query_streaming never needs them, so it only requests "custom").
+        The answer is the streamed text a user sees (no footnote, no sources block); the
+        retrieved contexts and the status flags come from the final graph state.
         """
         if not x_eval_token or not secrets.compare_digest(x_eval_token.encode(), key.encode()):
             raise HTTPException(status_code=404)
 
-        # Mirrors process_query_streaming's initial_state block (streaming.py) - keep both in
-        # sync if that shape changes. No conversation history: eval questions are standalone.
-        initial_state = {
-            "query": request.question,
-            "metadata": {"session_type": "eval"},
-            "raw_documents": [],
-            "conversation_context": None,
-            "metadata_filters": None,
-            "user_messages_history": None,
-        }
-
-        answer: Optional[str] = None
+        # Same path as every other route: process_query_streaming -> consume_stream, so
+        # the output guards and the answer text are exactly what a user would get.
+        # final_state additionally captures raw_documents and the status flags.
         final_state: Dict[str, Any] = {}
-        error_message: Optional[str] = None
-        saw_error_event = False
-
+        renderer = EvalRenderer()
         try:
-            async for mode, payload in graph.astream(initial_state, stream_mode=["custom", "values"]):
-                if mode == "custom":
-                    event = payload.get("event")
-                    if event == "final_answer":
-                        answer = payload["data"].get("text")
-                    elif event == "error":
-                        saw_error_event = True
-                        error_message = payload.get("data", {}).get("error")
-                elif mode == "values":
-                    final_state = payload
+            async for _ in consume_stream(
+                process_query_streaming(graph, request.question, session_type="eval",
+                                        final_state=final_state),
+                make_output_filter(blocklist, blocklist_notice),
+                make_output_classifier(classification_config),
+                renderer,
+            ):
+                pass  # EvalRenderer collects everything itself
         except Exception as exc:
             logger.error(f"eval_query pipeline error: {exc}", exc_info=True)
             return EvalQueryResponse(status="error", error=str(exc))
 
-        # Production withholds answers via the output blocklist/classifier inside consume_stream;
-        # apply the same guards here so a withheld answer is never scored as a real one.
-        if answer and await answer_withheld_by_guards(
-            answer,
-            make_output_filter(blocklist, blocklist_notice),
-            make_output_classifier(classification_config),
-        ):
-            answer = None
-            output_guard_blocked = True
-        else:
-            output_guard_blocked = False
+        # The streamed text, without footnote or sources. None when an output guard
+        # withheld the answer, so a withheld answer is never scored as a real one.
+        answer = None if renderer.withheld else ("".join(renderer.parts).strip() or None)
+        error_message = renderer.error_message
 
         chunks = [
             EvalContext(text=doc.page_content, metadata=doc.metadata)
@@ -125,11 +132,10 @@ def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response
         metadata = final_state.get("metadata", {})
         retrieval_success = metadata.get("retrieval_success")
 
-        if final_state.get("guard_blocked") or output_guard_blocked:
+        if final_state.get("guard_blocked") or renderer.withheld:
             status = "blocked"
-        elif saw_error_event:
+        elif error_message is not None:
             status = "error"
-            error_message = error_message or "graph emitted an error event"
         elif retrieval_success is False:
             status = "error"
             error_message = error_message or metadata.get("retrieval_error") or "retrieval failed"

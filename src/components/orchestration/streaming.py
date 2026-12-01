@@ -299,8 +299,6 @@ async def process_query_streaming(
     (raw_documents, metadata, guard_blocked, ...), for callers that need more than the
     rendered stream (the eval route). Left as is when the graph fails before any state.
     """
-    # This initial_state block is mirrored in components/api/eval_route.py -
-    # keep both in sync if this shape changes.
     initial_state = {
         "query": query,
         "metadata": {"session_type": session_type},

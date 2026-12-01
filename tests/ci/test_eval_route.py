@@ -14,25 +14,29 @@ DOC = Document(page_content="The silver award.", metadata={"filename": "Evidence
 
 
 class Graph:
-    """Fake compiled graph: yields (mode, payload) pairs like astream(stream_mode=[...])."""
+    """Fake compiled graph: astream(stream_mode=["custom", "values"]) like LangGraph."""
 
     def __init__(self, answer="The silver award [1].", documents=(DOC,), error=None,
-                 metadata=None, guard_blocked=False, raises=None):
+                 metadata=None, guard_blocked=False, raises=None, final_answer=None):
         self.calls = []
         self.answer, self.documents, self.error = answer, list(documents), error
         self.metadata = {"retrieval_success": True} if metadata is None else metadata
         self.guard_blocked, self.raises = guard_blocked, raises
+        self.final_answer = final_answer
 
-    async def astream(self, state, **kwargs):
+    async def astream(self, state, stream_mode):
+        assert stream_mode == ["custom", "values"]
         self.calls.append(state)
         if self.raises:
             raise self.raises
+        yield "values", {**state, "raw_documents": self.documents, "metadata": self.metadata,
+                         "guard_blocked": self.guard_blocked}
         if self.error:
             yield "custom", {"event": "error", "data": {"error": self.error}}
         elif self.answer:
-            yield "custom", {"event": "final_answer", "data": {"text": self.answer}}
-        yield "values", {"raw_documents": self.documents, "metadata": self.metadata,
-                         "guard_blocked": self.guard_blocked}
+            yield "custom", {"event": "data", "data": self.answer}
+            yield "custom", {"event": "final_answer",
+                             "data": {"text": self.final_answer or self.answer, "webSources": []}}
 
 
 def post(graph, token=KEY, **router_kwargs):
@@ -72,6 +76,11 @@ def test_ok_returns_answer_contexts_and_instance():
     assert set(body["instance"]) == {"version", "commit"}
     assert graph.calls[0]["query"] == "Which award?"
     assert graph.calls[0]["metadata"] == {"session_type": "eval"}
+
+
+def test_answer_is_the_streamed_text_not_the_cleaned_final_answer():
+    graph = Graph(answer="As (Document 1) says, silver.", final_answer="As [1] says, silver.")
+    assert post(graph).json()["answer"] == "As (Document 1) says, silver."
 
 
 def test_no_context_when_retrieval_succeeded_empty():
