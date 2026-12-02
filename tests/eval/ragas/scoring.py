@@ -3,7 +3,7 @@ Scores "ok"-status eval cases with RAGAS's v1 metrics (Step 3 - Scoring - of the
 plan): faithfulness, context recall, context precision, factual correctness.
 
 Only "ok" cases are scored - a failed/blocked/no-context case is never averaged in as if it
-were a real answer (see the status taxonomy in main.py's eval_query).
+were a real answer (see the status taxonomy in src/components/api/eval_route.py).
 """
 import math
 from typing import Any, Dict, List, Optional

@@ -16,7 +16,9 @@ import pytest
 
 from components.guardrails.output_guard import StreamingBlocklistFilter, compile_blocklist
 from components.orchestration.renderers import MarkdownRenderer, OpenAIChunkRenderer
-from components.orchestration.streaming import answer_withheld_by_guards, consume_stream, prepare_conversation
+from components.orchestration.streaming import (
+    consume_stream, prepare_conversation, process_query_streaming,
+)
 
 SOURCES = [{"title": "Wheat guide", "uri": "https://example.org/wheat"}]
 FILTERS = {"filters": {"crop_type": ["wheat"]}, "narrowed": False}
@@ -208,19 +210,46 @@ def test_a_request_with_a_user_message_logs_no_warning(caplog):
     assert "No user message" not in caplog.text
 
 
-def test_answer_with_blocked_term_is_withheld():
-    assert asyncio.run(answer_withheld_by_guards("this has a badword in it", _blocklist_filter())) is True
+# --- process_query_streaming: optional final graph state ---
+
+class _StateGraph:
+    """Fake compiled graph that honours astream's stream_mode like LangGraph does."""
+
+    def __init__(self):
+        self.modes = []
+
+    async def astream(self, state, stream_mode):
+        self.modes.append(stream_mode)
+        steps = [
+            ("custom", {"event": "data", "data": "Answer [1]"}),
+            ("values", {**state, "raw_documents": ["doc"]}),
+            ("values", {**state, "raw_documents": ["doc"], "metadata": {"retrieval_success": True}}),
+        ]
+        for mode, payload in steps:
+            if isinstance(stream_mode, list):
+                yield mode, payload
+            elif mode == stream_mode:
+                yield payload
 
 
-def test_clean_answer_is_not_withheld():
-    assert asyncio.run(answer_withheld_by_guards("a normal answer", _blocklist_filter())) is False
+def _collect(graph, **kwargs):
+    async def run():
+        return [e async for e in process_query_streaming(graph, "q", **kwargs)]
+    return asyncio.run(run())
 
 
-def test_classifier_verdict_withholds_answer_and_is_closed():
-    classifier = FlaggingClassifier("unsafe")
-    assert asyncio.run(answer_withheld_by_guards("some unsafe text", classifier=classifier)) is True
-    assert classifier.closed
+def test_final_state_is_filled_with_the_last_graph_state():
+    graph, final_state = _StateGraph(), {}
+    events = _collect(graph, final_state=final_state)
+    assert graph.modes == [["custom", "values"]]
+    assert final_state["raw_documents"] == ["doc"]
+    assert final_state["metadata"] == {"retrieval_success": True}
+    # The rendered event stream is the same as without final_state.
+    assert events == [{"type": "data", "content": "Answer [1]"}, {"type": "end", "content": ""}]
 
 
-def test_no_guards_never_withholds():
-    assert asyncio.run(answer_withheld_by_guards("anything")) is False
+def test_without_final_state_only_the_custom_channel_is_requested():
+    graph = _StateGraph()
+    events = _collect(graph)
+    assert graph.modes == ["custom"]
+    assert events == [{"type": "data", "content": "Answer [1]"}, {"type": "end", "content": ""}]

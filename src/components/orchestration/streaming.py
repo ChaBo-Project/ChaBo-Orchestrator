@@ -245,35 +245,6 @@ def make_output_classifier(classification_config: Optional[OutputClassificationC
     return StreamingClassifier(classification_config)
 
 
-async def answer_withheld_by_guards(
-    answer: str,
-    output_filter: Optional[StreamingBlocklistFilter] = None,
-    classifier: Optional[StreamingClassifier] = None,
-) -> bool:
-    """
-    Whether the output guards would withhold this complete answer. Used by non-streaming
-    callers (the eval route) that must not score text a real user would never see.
-    Same guards and same fresh-per-request instances as consume_stream.
-    """
-    try:
-        if output_filter is not None:
-            _, hit = output_filter.feed(answer)
-            if not hit:
-                _, hit = output_filter.flush_final()
-            if hit:
-                return True
-        if classifier is not None:
-            if classifier.feed(answer):
-                return True
-            _, hit = await classifier.flush_final()
-            if hit:
-                return True
-        return False
-    finally:
-        if classifier is not None:
-            await classifier.aclose()
-
-
 async def process_query_streaming(
     compiled_graph,
     query: str,
@@ -286,6 +257,7 @@ async def process_query_streaming(
     ingestor_context: str = None,
     session_type: str = "chatui",
     supplied_documents=None,
+    final_state: Optional[Dict[str, Any]] = None,
 ):
     """
     Process a query through the LangGraph workflow with streaming.
@@ -293,9 +265,11 @@ async def process_query_streaming(
     `ingestor_context` is already-chunked attachment text (from UIs that extract it themselves
     and send it on the chat request). `ingest_node` leaves it untouched when no raw
     `file_content` is supplied.
+
+    `final_state`: pass an empty dict to have it filled with the graph's final state
+    (raw_documents, metadata, guard_blocked, ...), for callers that need more than the
+    rendered stream (the eval route). Left as is when the graph fails before any state.
     """
-    # This initial_state block is mirrored in main.py's eval_query() route -
-    # keep both in sync if this shape changes.
     initial_state = {
         "query": query,
         "metadata": {"session_type": session_type},
@@ -324,10 +298,21 @@ async def process_query_streaming(
         initial_state["filename"] = filename
 
     try:
-        graph_stream = compiled_graph.astream(initial_state, stream_mode="custom")
+        # The "values" channel carries the full graph state after each step; only
+        # requested when the caller asked for it.
+        if final_state is None:
+            graph_stream = compiled_graph.astream(initial_state, stream_mode="custom")
+        else:
+            graph_stream = compiled_graph.astream(initial_state, stream_mode=["custom", "values"])
         # aclosing: if our consumer stops early, stop the graph (and its LLM call) too.
         async with aclosing(graph_stream):
             async for output in graph_stream:
+                if final_state is not None:
+                    mode, output = output
+                    if mode == "values":
+                        final_state.clear()
+                        final_state.update(output)
+                        continue
                 if output.get("event") == "data":
                     yield {"type": "data", "content": output["data"]}
                 elif output.get("event") == "filters_applied":
