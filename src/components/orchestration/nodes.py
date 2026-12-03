@@ -161,6 +161,8 @@ async def generate_node_streaming(state: "GraphState", generator: "Generator", *
         logger.info(f"Including ingestor context ({len(ingestor_context)} chars) with retrieved docs")
 
     accumulated_text = ""
+    # generate_streaming reports failures as an error event rather than raising.
+    error_message = None
     logger.info(f"Generation: {query[:50]}... ({len(raw_docs)} docs)")
     conversation_context = state.get("conversation_context")
 
@@ -175,6 +177,8 @@ async def generate_node_streaming(state: "GraphState", generator: "Generator", *
             # Track content to calculate metadata (length) at the end
             if event.get("event") == "data":
                 accumulated_text += event.get("data", "")
+            elif event.get("event") == "error":
+                error_message = event.get("data", {}).get("error") or "generation failed"
 
             # Use StreamWriter to emit custom events
             writer(event)
@@ -183,9 +187,11 @@ async def generate_node_streaming(state: "GraphState", generator: "Generator", *
         duration = (datetime.now() - start_time).total_seconds()
         metadata.update({
             "generation_duration": duration,
-            "generation_success": True,
+            "generation_success": error_message is None,
             "response_length": len(accumulated_text)
         })
+        if error_message is not None:
+            metadata["generation_error"] = error_message
 
         logger.info(f"Streaming complete in {duration:.2f}s. Length: {len(accumulated_text)}")
 
