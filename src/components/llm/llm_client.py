@@ -11,15 +11,15 @@ import time
 from typing import AsyncGenerator, Optional
 from urllib.parse import urlparse
 
-from langchain_openai import ChatOpenAI
-from langchain_anthropic import ChatAnthropic
-from langchain_cohere import ChatCohere
-from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
+import httpx
+from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel  # for typing
 
 from ..utils import get_auth_for_generator
 
 logger = logging.getLogger(__name__)
+
+HF_ROUTER_URL = "https://router.huggingface.co/v1"
 
 
 def _is_http_url(value: Optional[str]) -> bool:
@@ -27,13 +27,19 @@ def _is_http_url(value: Optional[str]) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
+def _openai_base_url(url: str) -> str:
+    """OpenAI-compatible base URL of a server: `<url>/v1`, without doubling `/v1`."""
+    url = url.strip().rstrip("/")
+    return url if url.endswith("/v1") else f"{url}/v1"
+
+
 # Providers whose request body can carry `chat_template_kwargs` (OpenAI-compatible
 # chat completions: HF router/TGI, vLLM, SGLang, Azure AI Foundry).
 CHAT_TEMPLATE_KWARGS_PROVIDERS = {"huggingface", "huggingface_router", "openai", "azure"}
 
 
-def _parse_chat_template_kwargs(value, where: str) -> Optional[dict]:
-    """Parse the optional JSON object; empty/unset means "send nothing"."""
+def _parse_json_object(value, where: str, example: str) -> Optional[dict]:
+    """Parse an optional JSON-object setting; empty/unset means "send nothing"."""
     if value is None or isinstance(value, dict):
         return value or None
     if not str(value).strip():
@@ -42,10 +48,30 @@ def _parse_chat_template_kwargs(value, where: str) -> Optional[dict]:
         parsed = json.loads(value)
     except json.JSONDecodeError as e:
         raise ValueError(f"LLM config: {where} must be a JSON object, e.g. "
-                         f'{{"enable_thinking": false}}; got {value!r} ({e}).') from e
+                         f"{example}; got {value!r} ({e}).") from e
     if not isinstance(parsed, dict):
         raise ValueError(f"LLM config: {where} must be a JSON object, got {value!r}.")
     return parsed or None
+
+
+def _served_model_name(endpoint_url: str, api_key: str) -> str:
+    """Model name an OpenAI-compatible endpoint serves, read from `<url>/v1/models`.
+
+    vLLM rejects any other name with a 404; TGI ignores the name. Falls back to
+    "tgi" when the endpoint can't answer (e.g. scaled to zero or initializing).
+    """
+    url = f"{_openai_base_url(endpoint_url)}/models"
+    try:
+        response = httpx.get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=10)
+        response.raise_for_status()
+        return response.json()["data"][0]["id"]
+    except Exception as e:
+        logger.warning(
+            "Could not read the served model name from %s (%s: %s); sending model='tgi', "
+            "which only TGI accepts. Set MODEL to the served model name and ENDPOINT_URL "
+            "to the endpoint URL to avoid this lookup.", url, type(e).__name__, e,
+        )
+        return "tgi"
 
 
 class LLMClient:
@@ -61,14 +87,24 @@ class LLMClient:
         inference_provider: Optional[str] = None,
         organization: Optional[str] = None,
         azure_endpoint: Optional[str] = None,
+        endpoint_url: Optional[str] = None,
         auth_config: Optional[dict] = None,
         streaming: bool = True,
         task: Optional[str] = None,
         chat_template_kwargs: Optional[dict] = None,
+        chat_model_kwargs: Optional[dict] = None,
     ):
         # Without an endpoint, ChatOpenAI defaults to api.openai.com and would send the Azure key there.
         if provider == "azure" and not _is_http_url(azure_endpoint):
             raise ValueError(f"provider 'azure' requires azure_endpoint to be an http(s) URL, got {azure_endpoint!r}.")
+        if endpoint_url:
+            if provider != "huggingface":
+                raise ValueError(f"endpoint_url is only used with provider 'huggingface', got provider {provider!r}.")
+            if not _is_http_url(endpoint_url):
+                raise ValueError(f"endpoint_url must be an http(s) URL, got {endpoint_url!r}.")
+            if _is_http_url(model):
+                raise ValueError("With endpoint_url set, model must be the endpoint's served model name "
+                                 f"(e.g. Qwen/Qwen3.8-27B), not a URL: got {model!r}.")
         if chat_template_kwargs and provider not in CHAT_TEMPLATE_KWARGS_PROVIDERS:
             raise ValueError(
                 f"chat_template_kwargs is not supported for provider {provider!r} "
@@ -81,11 +117,15 @@ class LLMClient:
         self.inference_provider = inference_provider
         self.organization = organization
         self.azure_endpoint = azure_endpoint
+        self.endpoint_url = endpoint_url or None
         self.streaming = streaming
         # Task name (generation, query_rewrite, ...) shown in LLM log lines.
         self.task = task or "-"
         # Extra chat-template variables (e.g. {"enable_thinking": false}); None = send nothing.
         self.chat_template_kwargs = chat_template_kwargs or None
+        # Any constructor argument of the provider's LangChain chat class
+        # (e.g. {"reasoning_effort": "none"}); merged last, so it wins.
+        self.chat_model_kwargs = chat_model_kwargs or None
 
         # Resolve auth from the provider's env var unless explicitly supplied.
         self.auth_config = auth_config if auth_config is not None else get_auth_for_generator(provider)
@@ -94,76 +134,86 @@ class LLMClient:
         logger.info(f"LLMClient initialized with provider: {self.provider}, model: {self.model}")
 
     def _build_chat_model(self) -> BaseChatModel:
-        """Initialize the appropriate LangChain chat model based on provider."""
-        common_params = {"temperature": self.temperature, "max_tokens": self.max_tokens, "streaming": self.streaming}
+        """Build the provider's LangChain chat class through init_chat_model.
+
+        ChaBo adds only connection arguments; CHAT_MODEL_KWARGS passes any other
+        constructor argument straight through, with no mapping of our own.
+        """
+        model, lc_provider, kwargs = self._chat_model_args()
+        kwargs = {"temperature": self.temperature, "streaming": self.streaming, **kwargs}
+        kwargs.setdefault("max_tokens", self.max_tokens)
+
         # Sent in the request body only when configured, so unset = unchanged requests.
-        template_body = (
-            {"chat_template_kwargs": self.chat_template_kwargs} if self.chat_template_kwargs else {}
-        )
-        openai_extra = {"extra_body": template_body} if template_body else {}
+        extra_body = dict(kwargs.pop("extra_body", None) or {})
+        if self.chat_template_kwargs:
+            extra_body["chat_template_kwargs"] = self.chat_template_kwargs
+        user_kwargs = dict(self.chat_model_kwargs or {})
+        extra_body.update(user_kwargs.pop("extra_body", None) or {})
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        kwargs.update(user_kwargs)
 
-        providers = {
-            "openai": lambda: ChatOpenAI(model=self.model, openai_api_key=self.auth_config["api_key"], **openai_extra, **common_params),
-            "anthropic": lambda: ChatAnthropic(model=self.model, anthropic_api_key=self.auth_config["api_key"], **common_params),
-            "cohere": lambda: ChatCohere(model=self.model, cohere_api_key=self.auth_config["api_key"], **common_params),
-            "huggingface": lambda: self._build_hf_chat_model(template_body, **common_params),
-            "huggingface_router": lambda: self._build_hf_router_chat_model(**openai_extra, **common_params),
-            "azure": lambda: ChatOpenAI(model=self.model, openai_api_key=self.auth_config["api_key"], base_url=self.azure_endpoint, extra_body={"max_tokens": self.max_tokens, **template_body}, temperature=self.temperature, streaming=self.streaming),
-        }
+        return init_chat_model(model, model_provider=lc_provider, **kwargs)
 
-        if self.provider not in providers:
-            raise ValueError(f"Unsupported provider: {self.provider}")
+    def _chat_model_args(self) -> tuple:
+        """(model, init_chat_model provider, connection kwargs) for self.provider."""
+        api_key = self.auth_config["api_key"]
+        if self.provider == "openai":
+            return self.model, "openai", {"openai_api_key": api_key}
+        if self.provider == "anthropic":
+            return self.model, "anthropic", {"anthropic_api_key": api_key}
+        if self.provider == "cohere":
+            return self.model, "cohere", {"cohere_api_key": api_key}
+        if self.provider == "mistralai":
+            return self.model, "mistralai", {"mistral_api_key": api_key}
+        if self.provider == "azure":
+            # Azure AI Foundry reads max_tokens from the body; the top-level field is not sent.
+            return self.model, "openai", {
+                "openai_api_key": api_key, "base_url": self.azure_endpoint,
+                "max_tokens": None, "extra_body": {"max_tokens": self.max_tokens},
+                "use_responses_api": False,
+            }
+        if self.provider == "huggingface_router":
+            return self._hf_router_args()
+        if self.provider == "huggingface":
+            return self._hf_endpoint_args()
+        raise ValueError(f"Unsupported provider: {self.provider}")
 
-        return providers[self.provider]()
-
-    def _build_hf_router_chat_model(self, **common_params) -> BaseChatModel:
-        """Opt-in hosted chat routing without the Hub SDK's provider registry."""
+    def _hf_router_args(self) -> tuple:
+        """Hosted models through the HF router; `:provider` in the model name picks the provider."""
         model = self.model
         if self.inference_provider and self.inference_provider != "auto" and ":" not in model:
             model = f"{model}:{self.inference_provider}"
-        return ChatOpenAI(
-            model=model,
-            openai_api_key=self.auth_config["api_key"],
-            base_url="https://router.huggingface.co/v1",
-            default_headers={"X-HF-Bill-To": self.organization} if self.organization else {},
-            **common_params,
-        )
+        return model, "openai", {
+            "openai_api_key": self.auth_config["api_key"],
+            "base_url": HF_ROUTER_URL,
+            "default_headers": {"X-HF-Bill-To": self.organization} if self.organization else {},
+            "use_responses_api": False,
+        }
 
-    def _build_hf_chat_model(self, template_body: dict, **common_params) -> BaseChatModel:
-        """Helper to configure HuggingFace model for Serverless or TGI Endpoint."""
-        # Check if the MODEL config parameter looks like a URL (custom TGI endpoint)
-        if self.model.startswith("http"):
-            logger.info(f"Using TGI Hosted Endpoint: {self.model}")
-            # --- TGI Endpoint Configuration ---
-            llm = HuggingFaceEndpoint(
-                endpoint_url=self.model,  # The model parameter is the TGI URL
-                huggingfacehub_api_token=self.auth_config["api_key"],
-                # Note: Setting the task is often unnecessary for TGI endpoints
-                task="text-generation",
-                temperature=self.temperature,
-                max_new_tokens=self.max_tokens,
-                streaming=self.streaming,
-            )
+    def _hf_endpoint_args(self) -> tuple:
+        """Dedicated endpoints (HF Inference Endpoints, vLLM, TGI) via `<url>/v1`.
+
+        A hosted model ID (no endpoint URL) is sent through the HF router instead.
+        """
+        if self.endpoint_url:
+            url, model = self.endpoint_url, self.model
+        elif _is_http_url(self.model):
+            url, model = self.model, _served_model_name(self.model, self.auth_config["api_key"])
         else:
-            logger.info(f"Using Hugging Face Serverless API for model: {self.model}")
-            # --- Serverless Configuration ---
-            llm = HuggingFaceEndpoint(
-                repo_id=self.model,  # The model parameter is the model ID
-                huggingfacehub_api_token=self.auth_config["api_key"],
-                task="text-generation",
-                provider=self.inference_provider,
-                server_kwargs={"bill_to": self.organization},
-                temperature=self.temperature,
-                max_new_tokens=self.max_tokens,
-                streaming=self.streaming,
+            logger.warning(
+                "provider 'huggingface' with a hosted model ID (%s) is deprecated: use provider "
+                "'huggingface_router' and put the provider after the model name (e.g. "
+                "%s:novita, or :fastest). Sending this request through the HF router.",
+                self.model, self.model,
             )
-
-        # ChatHuggingFace wraps the endpoint and handles chat templating.
-        # extra_body reaches InferenceClient.chat_completion (e.g. chat_template_kwargs).
-        bind_kwargs = {"max_tokens": self.max_tokens}
-        if template_body:
-            bind_kwargs["extra_body"] = template_body
-        return ChatHuggingFace(llm=llm).bind(**bind_kwargs)
+            return self._hf_router_args()
+        logger.info("Using dedicated endpoint %s with model %s", url, model)
+        return model, "openai", {
+            "openai_api_key": self.auth_config["api_key"],
+            "base_url": _openai_base_url(url),
+            "use_responses_api": False,
+        }
 
     # --- Inference calls -----------------------------------------------------
 
@@ -173,7 +223,8 @@ class LLMClient:
         try:
             logger.debug("Calling LLM without streaming")
             response = await self.chat_model.ainvoke(messages)
-            answer = response.content.strip()
+            # .text joins text parts of list content (e.g. Mistral thinking blocks).
+            answer = response.text.strip()
             logger.info(
                 "LLM call completed: task=%s streaming=False duration_s=%.3f "
                 "provider=%s inference_provider=%s model=%s output_chars=%s",
@@ -214,11 +265,12 @@ class LLMClient:
         try:
             logger.debug("Calling LLM with streaming")
             async for chunk in self.chat_model.astream(messages):
-                if hasattr(chunk, "content") and chunk.content:
+                text = chunk.text
+                if text:
                     if output_chars == 0:
                         first_chunk_s = "%.3f" % (time.perf_counter() - llm_started)
-                    output_chars += len(chunk.content)
-                    yield chunk.content
+                    output_chars += len(text)
+                    yield text
 
             logger.info(
                 "LLM call completed: task=%s streaming=True duration_s=%.3f "
@@ -308,7 +360,9 @@ _FIELDS = {
     "inference_provider": ("inference_provider", None, False),
     "organization":       ("organization",       None, False),
     "azure_endpoint":     ("azure_endpoint",     None, False),
+    "endpoint_url":       ("endpoint_url",       None, False),
     "chat_template_kwargs": ("chat_template_kwargs", None, False),
+    "chat_model_kwargs":  ("chat_model_kwargs",  None, False),
 }
 
 
@@ -341,9 +395,15 @@ def build_llm_client(config, task: str) -> "LLMClient":
 
     resolved["max_tokens"] = int(resolved["max_tokens"])
     resolved["temperature"] = float(resolved["temperature"])
-    resolved["chat_template_kwargs"] = _parse_chat_template_kwargs(
+    resolved["chat_template_kwargs"] = _parse_json_object(
         resolved["chat_template_kwargs"],
         f"[{section}] {key_prefix}chat_template_kwargs (or env {env_prefix}CHAT_TEMPLATE_KWARGS)",
+        '{"enable_thinking": false}',
+    )
+    resolved["chat_model_kwargs"] = _parse_json_object(
+        resolved["chat_model_kwargs"],
+        f"[{section}] {key_prefix}chat_model_kwargs (or env {env_prefix}CHAT_MODEL_KWARGS)",
+        '{"reasoning_effort": "none"}',
     )
     if resolved["provider"] == "azure" and not _is_http_url(resolved["azure_endpoint"]):
         raise ValueError(
@@ -357,6 +417,7 @@ def build_llm_client(config, task: str) -> "LLMClient":
     logger.info(
         f"LLM client for task '{task}': provider={resolved['provider']}, model={resolved['model']}"
         + (f", chat_template_kwargs={resolved['chat_template_kwargs']}" if resolved["chat_template_kwargs"] else "")
+        + (f", chat_model_kwargs={sorted(resolved['chat_model_kwargs'])}" if resolved["chat_model_kwargs"] else "")
     )
     return LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task, **resolved)
 

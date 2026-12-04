@@ -36,24 +36,53 @@ def test_router_factory_uses_hf_token(monkeypatch):
     assert client.chat_model.default_headers == {}
 
 
-@pytest.mark.parametrize("model", ["org/model", "https://tgi.example"])
-def test_existing_huggingface_provider_keeps_its_original_path(monkeypatch, model):
+def test_huggingface_with_hosted_model_id_warns_and_uses_the_router(caplog):
+    client = LLMClient(provider="huggingface", model="org/model", max_tokens=8, temperature=0.0,
+                       inference_provider="novita", organization="test-org",
+                       auth_config={"api_key": "test-key"})
+    assert "is deprecated: use provider 'huggingface_router'" in caplog.text
+    assert client.chat_model.model_name == "org/model:novita"
+    assert client.chat_model.openai_api_base == "https://router.huggingface.co/v1"
+    assert client.chat_model.default_headers == {"X-HF-Bill-To": "test-org"}
+
+
+@pytest.mark.parametrize("endpoint_url", ["https://ep.example", "https://ep.example/", "https://ep.example/v1"])
+def test_huggingface_endpoint_url_uses_its_v1_api_with_the_served_model(endpoint_url):
+    client = LLMClient(provider="huggingface", model="Qwen/Qwen3.8-27B", max_tokens=8,
+                       temperature=0.0, endpoint_url=endpoint_url, auth_config={"api_key": "test-key"})
+    assert client.chat_model.openai_api_base == "https://ep.example/v1"
+    assert client.chat_model.model_name == "Qwen/Qwen3.8-27B"
+
+
+def _patch_models_lookup(monkeypatch, response):
     import components.llm.llm_client as module
-    captured = {}
+    calls = []
 
-    def endpoint(**kwargs):
-        captured.update(kwargs)
-        return object()
+    def get(url, **kwargs):
+        calls.append((url, kwargs["headers"]))
+        if isinstance(response, Exception):
+            raise response
+        return httpx.Response(200, json=response, request=httpx.Request("GET", url))
 
-    class WrappedEndpoint:
-        def bind(self, **kwargs):
-            return self
+    monkeypatch.setattr(module.httpx, "get", get)
+    return calls
 
-    monkeypatch.setattr(module, "HuggingFaceEndpoint", endpoint)
-    monkeypatch.setattr(module, "ChatHuggingFace", lambda **kwargs: WrappedEndpoint())
-    LLMClient(provider="huggingface", model=model, max_tokens=8, temperature=0.0,
-              inference_provider="auto", auth_config={"api_key": "test-key"})
-    assert captured.get("endpoint_url", captured.get("repo_id")) == model
+
+def test_huggingface_url_as_model_reads_the_served_model_name(monkeypatch):
+    calls = _patch_models_lookup(monkeypatch, {"data": [{"id": "Qwen/Qwen3.8-27B"}]})
+    client = LLMClient(provider="huggingface", model="https://ep.example", max_tokens=8,
+                       temperature=0.0, auth_config={"api_key": "test-key"})
+    assert calls == [("https://ep.example/v1/models", {"Authorization": "Bearer test-key"})]
+    assert client.chat_model.openai_api_base == "https://ep.example/v1"
+    assert client.chat_model.model_name == "Qwen/Qwen3.8-27B"
+
+
+def test_huggingface_url_as_model_falls_back_to_tgi_when_the_endpoint_is_down(monkeypatch, caplog):
+    _patch_models_lookup(monkeypatch, httpx.ConnectError("asleep"))
+    client = LLMClient(provider="huggingface", model="https://ep.example", max_tokens=8,
+                       temperature=0.0, auth_config={"api_key": "test-key"})
+    assert client.chat_model.model_name == "tgi"
+    assert "Could not read the served model name" in caplog.text
 
 
 @pytest.mark.parametrize("template", [None, {"enable_thinking": False}])
@@ -62,6 +91,41 @@ def test_router_preserves_optional_chat_template_kwargs(template):
                        temperature=0.0, chat_template_kwargs=template,
                        auth_config={"api_key": "test-key"})
     assert client.chat_model.extra_body == ({"chat_template_kwargs": template} if template else None)
+
+
+def _mock_transport(sync, transport, **extra):
+    """Send requests to httpx mock transports, through the CHAT_MODEL_KWARGS pass-through."""
+    return {"http_client": sync, "http_async_client": transport, "max_retries": 0, **extra}
+
+
+def _ok_handler(requests):
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"id": "test", "object": "chat.completion",
+                                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
+    return handler
+
+
+def test_endpoint_http_request_goes_to_its_v1_chat_completions():
+    requests = []
+
+    async def run():
+        handler = _ok_handler(requests)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+                client = LLMClient(provider="huggingface", model="Qwen/Qwen3.8-27B", max_tokens=8,
+                                   temperature=0.0, endpoint_url="https://ep.example", streaming=False,
+                                   chat_model_kwargs=_mock_transport(sync, transport, reasoning_effort="none"),
+                                   auth_config={"api_key": "test-key"})
+                return await client.ainvoke([("user", "Reply OK")])
+
+    assert asyncio.run(run()) == "OK"
+    request = requests[0]
+    assert str(request.url) == "https://ep.example/v1/chat/completions"
+    assert request.headers["Authorization"] == "Bearer test-key"
+    body = json.loads(request.content)
+    assert body["model"] == "Qwen/Qwen3.8-27B"
+    assert body["reasoning_effort"] == "none"
 
 
 @pytest.mark.parametrize("inference_provider,model,expected", [
@@ -73,8 +137,6 @@ def test_router_preserves_optional_chat_template_kwargs(template):
 @pytest.mark.parametrize("streaming", [False, True])
 def test_router_http_request_and_answer(monkeypatch, inference_provider, model, expected, streaming):
     """Exercise the real OpenAI SDK's HTTP boundary, including SSE decoding."""
-    import components.llm.llm_client as module
-    original = module.ChatOpenAI
     requests = []
 
     def handler(request):
@@ -92,11 +154,10 @@ def test_router_http_request_and_answer(monkeypatch, inference_provider, model, 
     async def run():
         with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-                monkeypatch.setattr(module, "ChatOpenAI", lambda **kwargs: original(
-                    http_client=sync, http_async_client=transport, max_retries=0, **kwargs))
                 client = LLMClient(provider="huggingface_router", model=model, max_tokens=8,
                                    temperature=0.0, inference_provider=inference_provider,
                                    organization="test-org", chat_template_kwargs={"enable_thinking": False},
+                                   chat_model_kwargs=_mock_transport(sync, transport, reasoning_effort="none"),
                                    streaming=streaming, auth_config={"api_key": "test-key"})
                 if streaming:
                     return "".join([chunk async for chunk in client.astream([("user", "Reply OK")])])
@@ -111,24 +172,21 @@ def test_router_http_request_and_answer(monkeypatch, inference_provider, model, 
     body = json.loads(request.content)
     assert body["model"] == expected
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["reasoning_effort"] == "none"  # top-level, as the router documents it
     assert body["stream"] is streaming
 
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_router_controlled_failure_preserves_current_logging_and_errors(monkeypatch, caplog, streaming):
-    import components.llm.llm_client as module
-    original = module.ChatOpenAI
-
     def handler(request):
         return httpx.Response(429, json={"error": {"message": "Synthetic overload", "type": "rate_limit_error"}})
 
     async def run():
         with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-                monkeypatch.setattr(module, "ChatOpenAI", lambda **kwargs: original(
-                    http_client=sync, http_async_client=transport, max_retries=0, **kwargs))
                 client = LLMClient(provider="huggingface_router", model="org/model", max_tokens=8,
                                    temperature=0.0, streaming=streaming, task="generation",
+                                   chat_model_kwargs=_mock_transport(sync, transport),
                                    auth_config={"api_key": "test-key"})
                 if streaming:
                     return [chunk async for chunk in client.astream([("user", "Reply OK")])]
