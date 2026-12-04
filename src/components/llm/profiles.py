@@ -27,6 +27,8 @@ PROFILE_FIELDS = {
     "api_key_env": False,
     "chat_model_kwargs": False,
     "chat_template_kwargs": False,
+    "wake_early": False,         # dedicated endpoint that scales to zero: wake it when the chain starts failing
+    "scale_up_timeout_s": False, # seconds the HF proxy holds a request while the endpoint wakes
 }
 
 

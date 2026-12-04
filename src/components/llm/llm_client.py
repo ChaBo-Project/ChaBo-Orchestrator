@@ -75,6 +75,24 @@ def _served_model_name(endpoint_url: str, api_key: str) -> str:
         return "tgi"
 
 
+# Background wake-ups of scale-to-zero endpoints: last wake per circuit, and the running
+# tasks (kept referenced so they aren't garbage-collected mid-flight).
+_last_wake: dict = {}
+_wake_tasks: set = set()
+WAKE_TIMEOUT_S = 10
+
+
+async def _send_wake(url: str, api_key: str):
+    """One short request that makes a scaled-to-zero HF endpoint start; the answer
+    (usually 503 while it starts) doesn't matter. Returns the status, or the error."""
+    try:
+        async with httpx.AsyncClient(timeout=WAKE_TIMEOUT_S) as http:
+            response = await http.get(url, headers={"Authorization": f"Bearer {api_key}"})
+        return response.status_code
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+
 # Metadata key tagging each step of a fallback chain with its profile name.
 STEP_KEY = "chabo_llm_step"
 
@@ -82,10 +100,12 @@ STEP_KEY = "chabo_llm_step"
 class _StepTracker(AsyncCallbackHandler):
     """Records which chain step answered and which failed, from LangChain callbacks."""
 
-    def __init__(self, task: str):
+    def __init__(self, task: str, on_failure=None):
         self.task = task
         self.current: Optional[str] = None
         self.failed: list = []
+        # Called with the step name whenever a step fails or is skipped.
+        self.on_failure = on_failure
 
     async def on_chat_model_start(self, serialized, messages, *, metadata=None, **kwargs):
         self.current = (metadata or {}).get(STEP_KEY) or self.current
@@ -95,6 +115,8 @@ class _StepTracker(AsyncCallbackHandler):
             self.failed.append((self.current, type(error).__name__))
             logger.warning("LLM step failed: task=%s step=%s error_type=%s error=%s",
                            self.task, self.current, type(error).__name__, error)
+            if self.on_failure:
+                self.on_failure(self.current)
 
     def served_by(self) -> Optional[str]:
         """The step that answered; None before an answer or when every step failed."""
@@ -106,6 +128,8 @@ class _StepTracker(AsyncCallbackHandler):
         """A step whose circuit is open was skipped without a request."""
         self.failed.append((step, "CircuitOpen"))
         logger.info("LLM step skipped: task=%s step=%s circuit open", self.task, step)
+        if self.on_failure:
+            self.on_failure(step)
 
     def failed_steps(self) -> str:
         return ",".join(f"{step}:{error}" for step, error in self.failed) or "-"
@@ -119,6 +143,7 @@ class LLMClient:
     profile: Optional[str] = None
     fallbacks: tuple = ()
     breakers = None
+    wake_early = False
 
     def __init__(
         self,
@@ -139,6 +164,8 @@ class LLMClient:
         profile: Optional[str] = None,
         fallbacks: Optional[list] = None,
         breakers=None,
+        wake_early: bool = False,
+        scale_up_timeout_s: Optional[int] = None,
     ):
         # Without an endpoint, ChatOpenAI defaults to api.openai.com and would send the Azure key there.
         if provider == "azure" and not _is_http_url(azure_endpoint):
@@ -151,6 +178,9 @@ class LLMClient:
             if _is_http_url(model):
                 raise ValueError("With endpoint_url set, model must be the endpoint's served model name "
                                  f"(e.g. Qwen/Qwen3.8-27B), not a URL: got {model!r}.")
+        if (wake_early or scale_up_timeout_s) and not (provider == "huggingface" and endpoint_url):
+            raise ValueError("wake_early and scale_up_timeout_s are only used with a dedicated "
+                             "endpoint (provider 'huggingface' with endpoint_url).")
         if chat_template_kwargs and provider not in CHAT_TEMPLATE_KWARGS_PROVIDERS:
             raise ValueError(
                 f"chat_template_kwargs is not supported for provider {provider!r} "
@@ -178,6 +208,10 @@ class LLMClient:
         self.fallbacks = tuple(fallbacks or ())
         # Circuit-breaker factory (breaker.py) shared by the chain's steps; None = no breakers.
         self.breakers = breakers
+        # Scale-to-zero endpoint: woken in the background as soon as an earlier chain step
+        # fails, and requests ask the HF proxy to hold them while it starts.
+        self.wake_early = bool(wake_early)
+        self.scale_up_timeout_s = scale_up_timeout_s
 
         # Resolve auth from the provider's env var unless explicitly supplied.
         self.auth_config = auth_config if auth_config is not None else get_auth_for_generator(provider)
@@ -261,11 +295,15 @@ class LLMClient:
             )
             return self._hf_router_args()
         logger.info("Using dedicated endpoint %s with model %s", url, model)
-        return model, "openai", {
+        args = {
             "openai_api_key": self.auth_config["api_key"],
             "base_url": _openai_base_url(url),
             "use_responses_api": False,
         }
+        if self.scale_up_timeout_s:
+            # HF Inference Endpoints: hold the request while a scaled-to-zero endpoint starts.
+            args["default_headers"] = {"X-Scale-Up-Timeout": str(self.scale_up_timeout_s)}
+        return model, "openai", args
 
     # --- Inference calls -----------------------------------------------------
 
@@ -292,12 +330,34 @@ class LLMClient:
             steps.append(step)
         return steps[0].with_fallbacks(steps[1:])
 
+    def _wake_fallbacks(self, failed_step: str) -> None:
+        """A step failed: wake every later wake_early step in the background, at most once
+        per breaker cooldown per endpoint, without delaying this request."""
+        cooldown = getattr(self.breakers, "default_ttl", None) or 300
+        now = time.monotonic()
+        for client in self.fallbacks:
+            last = _last_wake.get(client.circuit_name)
+            if (not client.wake_early or client.step_name == failed_step
+                    or (last is not None and now - last < cooldown)):
+                continue
+            _last_wake[client.circuit_name] = now
+            task = asyncio.get_running_loop().create_task(client._wake(failed_step))
+            _wake_tasks.add(task)
+            task.add_done_callback(_wake_tasks.discard)
+
+    async def _wake(self, failed_step: str) -> None:
+        url = f"{_openai_base_url(self.endpoint_url)}/models"
+        logger.info("LLM wake-up sent: task=%s step=%s after step=%s failed", self.task,
+                    self.step_name, failed_step)
+        result = await _send_wake(url, self.auth_config["api_key"])
+        logger.info("LLM wake-up answered: step=%s result=%s", self.step_name, result)
+
     def _start(self):
         """(runnable, call kwargs, tracker) for one call; without a chain the chat model
         is called exactly as before and tracker is None."""
         if not self.fallbacks:
             return self.chat_model, {}, None
-        tracker = _StepTracker(self.task)
+        tracker = _StepTracker(self.task, on_failure=self._wake_fallbacks)
         return self._runnable(tracker), {"config": {"callbacks": [tracker]}}, tracker
 
     def _served(self, tracker) -> "LLMClient":
@@ -549,7 +609,32 @@ def _profile_connection(config, name: str) -> tuple:
                                 f"{where} chat_model_kwargs", '{"reasoning_effort": "none"}')
     template = _parse_json_object(profile["chat_template_kwargs"],
                                   f"{where} chat_template_kwargs", '{"enable_thinking": false}')
+    resolved["wake_early"] = _profile_bool(profile["wake_early"], f"{where} wake_early")
+    resolved["scale_up_timeout_s"] = _profile_seconds(profile["scale_up_timeout_s"],
+                                                      f"{where} scale_up_timeout_s")
     return resolved, kwargs, template, profile["api_key_env"]
+
+
+def _profile_bool(value: Optional[str], where: str) -> bool:
+    if value is None:
+        return False
+    states = {"true": True, "yes": True, "on": True, "1": True,
+              "false": False, "no": False, "off": False, "0": False}
+    if value.lower() not in states:
+        raise ValueError(f"LLM config: {where} must be true or false, got {value!r}.")
+    return states[value.lower()]
+
+
+def _profile_seconds(value: Optional[str], where: str) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        seconds = int(value)
+    except ValueError:
+        seconds = 0
+    if seconds < 1:
+        raise ValueError(f"LLM config: {where} must be a positive number of seconds, got {value!r}.")
+    return seconds
 
 
 def _split_names(value: Optional[str]) -> list:
