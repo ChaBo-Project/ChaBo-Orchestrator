@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 from langchain.chat_models import init_chat_model
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models import BaseChatModel  # for typing
 
 from ..utils import get_auth_for_generator
@@ -74,8 +75,44 @@ def _served_model_name(endpoint_url: str, api_key: str) -> str:
         return "tgi"
 
 
+# Metadata key tagging each step of a fallback chain with its profile name.
+STEP_KEY = "chabo_llm_step"
+
+
+class _StepTracker(AsyncCallbackHandler):
+    """Records which chain step answered and which failed, from LangChain callbacks."""
+
+    def __init__(self, task: str):
+        self.task = task
+        self.current: Optional[str] = None
+        self.failed: list = []
+
+    async def on_chat_model_start(self, serialized, messages, *, metadata=None, **kwargs):
+        self.current = (metadata or {}).get(STEP_KEY) or self.current
+
+    async def on_llm_error(self, error, **kwargs):
+        if self.current:
+            self.failed.append((self.current, type(error).__name__))
+            logger.warning("LLM step failed: task=%s step=%s error_type=%s error=%s",
+                           self.task, self.current, type(error).__name__, error)
+
+    def served_by(self) -> Optional[str]:
+        """The step that answered; None before an answer or when every step failed."""
+        if self.current and not (self.failed and self.failed[-1][0] == self.current):
+            return self.current
+        return None
+
+    def failed_steps(self) -> str:
+        return ",".join(f"{step}:{error}" for step, error in self.failed) or "-"
+
+
 class LLMClient:
-    """A single configured LLM endpoint (reusable across modules)"""
+    """A single configured LLM endpoint (reusable across modules), optionally with
+    fallback clients tried in order when it fails (LangChain with_fallbacks)."""
+
+    # Class defaults, so instances made without __init__ (test doubles) behave as single clients.
+    profile: Optional[str] = None
+    fallbacks: tuple = ()
 
     def __init__(
         self,
@@ -94,6 +131,7 @@ class LLMClient:
         chat_template_kwargs: Optional[dict] = None,
         chat_model_kwargs: Optional[dict] = None,
         profile: Optional[str] = None,
+        fallbacks: Optional[list] = None,
     ):
         # Without an endpoint, ChatOpenAI defaults to api.openai.com and would send the Azure key there.
         if provider == "azure" and not _is_http_url(azure_endpoint):
@@ -129,6 +167,8 @@ class LLMClient:
         # Any constructor argument of the provider's LangChain chat class
         # (e.g. {"reasoning_effort": "none"}); merged last, so it wins.
         self.chat_model_kwargs = chat_model_kwargs or None
+        # LLMClients tried in order when this one fails (FALLBACK_PROFILES); () = no chain.
+        self.fallbacks = tuple(fallbacks or ())
 
         # Resolve auth from the provider's env var unless explicitly supplied.
         self.auth_config = auth_config if auth_config is not None else get_auth_for_generator(provider)
@@ -220,6 +260,39 @@ class LLMClient:
 
     # --- Inference calls -----------------------------------------------------
 
+    @property
+    def step_name(self) -> str:
+        return self.profile or "primary"
+
+    def _runnable(self):
+        """The chat model, or the primary chained with its fallbacks (built per call, so a
+        replaced chat_model is picked up)."""
+        if not self.fallbacks:
+            return self.chat_model
+        steps = [c.chat_model.with_config(metadata={STEP_KEY: c.step_name}, run_name=c.step_name)
+                 for c in [self, *self.fallbacks]]
+        return steps[0].with_fallbacks(steps[1:])
+
+    def _start(self):
+        """(runnable, call kwargs, tracker) for one call; without a chain the chat model
+        is called exactly as before and tracker is None."""
+        if not self.fallbacks:
+            return self.chat_model, {}, None
+        tracker = _StepTracker(self.task)
+        return self._runnable(), {"config": {"callbacks": [tracker]}}, tracker
+
+    def _served(self, tracker) -> "LLMClient":
+        """The client whose step answered (self without a chain)."""
+        if tracker is None:
+            return self
+        return next((c for c in [self, *self.fallbacks] if c.step_name == tracker.served_by()), self)
+
+    @staticmethod
+    def _chain_fields(tracker) -> str:
+        if tracker is None:
+            return ""
+        return f" served_by={tracker.served_by() or '-'} failed_steps={tracker.failed_steps()}"
+
     def _check_answer(self, answer_start: str, output_chars: int, finish_reason) -> None:
         """Warn about answers that point at a reasoning misconfiguration."""
         if output_chars == 0 and finish_reason == "length":
@@ -241,29 +314,32 @@ class LLMClient:
     async def ainvoke(self, messages: list) -> str:
         """Provider-agnostic LLM call using LangChain (non-streaming)."""
         llm_started = time.perf_counter()
+        runnable, call_kwargs, tracker = self._start()
         try:
             logger.debug("Calling LLM without streaming")
-            response = await self.chat_model.ainvoke(messages)
+            response = await runnable.ainvoke(messages, **call_kwargs)
+            served = self._served(tracker)
             # .text joins text parts of list content (e.g. Mistral thinking blocks).
             answer = response.text.strip()
-            self._check_answer(answer[:32], len(answer),
-                               (response.response_metadata or {}).get("finish_reason"))
+            served._check_answer(answer[:32], len(answer),
+                                 (response.response_metadata or {}).get("finish_reason"))
             logger.info(
                 "LLM call completed: task=%s streaming=False duration_s=%.3f "
-                "provider=%s inference_provider=%s model=%s output_chars=%s",
+                "provider=%s inference_provider=%s model=%s output_chars=%s%s",
                 self.task,
                 time.perf_counter() - llm_started,
-                self.provider,
-                self.inference_provider or "-",
-                self.model,
+                served.provider,
+                served.inference_provider or "-",
+                served.model,
                 len(answer),
+                self._chain_fields(tracker),
             )
             return answer
         except Exception as e:
             logger.exception(
                 "LLM call failed: task=%s streaming=False duration_s=%.3f "
                 "provider=%s inference_provider=%s model=%s "
-                "error_type=%s error=%s",
+                "error_type=%s error=%s%s",
                 self.task,
                 time.perf_counter() - llm_started,
                 self.provider,
@@ -271,6 +347,7 @@ class LLMClient:
                 self.model,
                 type(e).__name__,
                 e,
+                self._chain_fields(tracker),
             )
             raise
 
@@ -278,9 +355,12 @@ class LLMClient:
         """Provider-agnostic streaming LLM call using LangChain.
 
         Errors are logged and re-raised, like ainvoke(); the caller decides
-        what the user sees.
+        what the user sees. With fallbacks, the next step is tried only if a
+        step fails before its first chunk, so an answer never mixes models.
         """
         llm_started = time.perf_counter()
+        runnable, call_kwargs, tracker = self._start()
+        served = self
         output_chars = 0
         # Time to the first content chunk: separates a slow start (queueing,
         # prompt processing) from slow token output. "-" if none arrived.
@@ -290,29 +370,32 @@ class LLMClient:
         finish_reason = None
         try:
             logger.debug("Calling LLM with streaming")
-            async for chunk in self.chat_model.astream(messages):
+            async for chunk in runnable.astream(messages, **call_kwargs):
                 finish_reason = (chunk.response_metadata or {}).get("finish_reason") or finish_reason
                 text = chunk.text
                 if text:
                     if output_chars == 0:
                         first_chunk_s = "%.3f" % (time.perf_counter() - llm_started)
+                        served = self._served(tracker)
                     output_chars += len(text)
                     if len(answer_start) < 32:
                         answer_start += text
                     yield text
-            self._check_answer(answer_start, output_chars, finish_reason)
+            served = self._served(tracker)
+            served._check_answer(answer_start, output_chars, finish_reason)
 
             logger.info(
                 "LLM call completed: task=%s streaming=True duration_s=%.3f "
                 "first_chunk_s=%s provider=%s inference_provider=%s model=%s "
-                "output_chars=%s",
+                "output_chars=%s%s",
                 self.task,
                 time.perf_counter() - llm_started,
                 first_chunk_s,
-                self.provider,
-                self.inference_provider or "-",
-                self.model,
+                served.provider,
+                served.inference_provider or "-",
+                served.model,
                 output_chars,
+                self._chain_fields(tracker),
             )
         except (GeneratorExit, asyncio.CancelledError) as e:
             # The consumer stopped reading: client disconnect, output guard
@@ -325,31 +408,33 @@ class LLMClient:
             logger.info(
                 "LLM streaming ended early: task=%s reason=%s duration_s=%.3f "
                 "first_chunk_s=%s provider=%s inference_provider=%s model=%s "
-                "output_chars=%s",
+                "output_chars=%s%s",
                 self.task,
                 reason,
                 time.perf_counter() - llm_started,
                 first_chunk_s,
-                self.provider,
-                self.inference_provider or "-",
-                self.model,
+                served.provider,
+                served.inference_provider or "-",
+                served.model,
                 output_chars,
+                self._chain_fields(tracker),
             )
             raise
         except Exception as e:
             logger.exception(
                 "LLM streaming failed: task=%s duration_s=%.3f "
                 "first_chunk_s=%s provider=%s inference_provider=%s model=%s "
-                "output_chars=%s error_type=%s error=%s",
+                "output_chars=%s error_type=%s error=%s%s",
                 self.task,
                 time.perf_counter() - llm_started,
                 first_chunk_s,
-                self.provider,
-                self.inference_provider or "-",
-                self.model,
+                served.provider,
+                served.inference_provider or "-",
+                served.model,
                 output_chars,
                 type(e).__name__,
                 e,
+                self._chain_fields(tracker),
             )
             raise
 
@@ -394,6 +479,7 @@ _FIELDS = {
     "chat_template_kwargs": ("chat_template_kwargs", None, False),
     "chat_model_kwargs":  ("chat_model_kwargs",  None, False),
     "profile":            ("profile",            None, False),
+    "fallback_profiles":  ("fallback_profiles",  None, False),
 }
 
 
@@ -427,11 +513,37 @@ def _merge_chat_model_kwargs(base: Optional[dict], override: Optional[dict]) -> 
     return merged
 
 
+def _profile_connection(config, name: str) -> tuple:
+    """(connection fields, chat_model_kwargs, chat_template_kwargs, api_key_env) of a profile."""
+    from .profiles import PROFILE_SECTION_PREFIX, load_profile
+    profile = load_profile(config, name)
+    where = f"[{PROFILE_SECTION_PREFIX}{name}]"
+    resolved = {field: profile.get(field) for field in _CONNECTION_FIELDS}
+    # Profiles have one URL key, endpoint_url; for azure it is the resource URL.
+    if resolved["endpoint_url"] and resolved["provider"] not in ("huggingface", "azure"):
+        raise ValueError(f"LLM profile {where}: endpoint_url is only used with provider "
+                         f"'huggingface' or 'azure', got provider {resolved['provider']!r}.")
+    if resolved["provider"] == "azure":
+        resolved["azure_endpoint"] = resolved.pop("endpoint_url")
+        resolved["endpoint_url"] = None
+    kwargs = _parse_json_object(profile["chat_model_kwargs"],
+                                f"{where} chat_model_kwargs", '{"reasoning_effort": "none"}')
+    template = _parse_json_object(profile["chat_template_kwargs"],
+                                  f"{where} chat_template_kwargs", '{"enable_thinking": false}')
+    return resolved, kwargs, template, profile["api_key_env"]
+
+
+def _split_names(value: Optional[str]) -> list:
+    return [name.strip() for name in (value or "").split(",") if name.strip()]
+
+
 def build_llm_client(config, task: str) -> "LLMClient":
     """Build the self-contained LLMClient for a single task.
 
     The task either names a profile (`PROFILE` / `llm_profile`, an `[llm.<name>]` section)
     or declares provider/model itself (legacy keys). Raises if neither is set.
+    `FALLBACK_PROFILES` / `llm_fallback_profiles` (comma-separated profile names) adds
+    clients tried in order when the task's model fails.
     """
     if task not in TASK_CONFIG:
         raise ValueError(f"build_llm_client: unknown task {task!r}; known tasks: {list(TASK_CONFIG)}")
@@ -445,69 +557,68 @@ def build_llm_client(config, task: str) -> "LLMClient":
     def task_key(option):
         return f"[{section}] {key_prefix}{option} (or env {env_prefix}{option.upper()})"
 
+    # Task tuning, applied to the task's model and to each fallback.
+    max_tokens = int(task_value("max_tokens", 512))
+    temperature = float(task_value("temperature", 0.1))
+    task_kwargs = _parse_json_object(task_value("chat_model_kwargs"), task_key("chat_model_kwargs"),
+                                     '{"reasoning_effort": "none"}')
+    task_template = _parse_json_object(task_value("chat_template_kwargs"),
+                                       task_key("chat_template_kwargs"), '{"enable_thinking": false}')
+
+    def make_client(profile_name, resolved, profile_kwargs, profile_template, api_key_env, fallbacks=None):
+        where = f"[llm.{profile_name}]" if profile_name else None
+        resolved = {
+            **resolved, "max_tokens": max_tokens, "temperature": temperature,
+            "chat_model_kwargs": _merge_chat_model_kwargs(profile_kwargs, task_kwargs),
+            "chat_template_kwargs": task_template or profile_template,
+        }
+        if resolved["provider"] == "azure" and not _is_http_url(resolved["azure_endpoint"]):
+            key = f"{where} endpoint_url" if profile_name else task_key("azure_endpoint")
+            raise ValueError(
+                f"LLM config: {key} must be an http(s) URL when provider = azure, "
+                f"got {resolved['azure_endpoint']!r}."
+            )
+        # Resolve auth eagerly so a misconfigured task provider fails fast at construction.
+        auth_config = get_auth_for_generator(resolved["provider"], api_key_env)
+        logger.info(
+            f"LLM client for task '{task}': "
+            + (f"profile={profile_name}, " if profile_name else "")
+            + f"provider={resolved['provider']}, model={resolved['model']}"
+            + (f", chat_template_kwargs={resolved['chat_template_kwargs']}" if resolved["chat_template_kwargs"] else "")
+            + (f", chat_model_kwargs={sorted(resolved['chat_model_kwargs'])}" if resolved["chat_model_kwargs"] else "")
+        )
+        try:
+            client = LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task,
+                               profile=profile_name, fallbacks=fallbacks, **resolved)
+        except ValueError as e:
+            if profile_name:
+                raise ValueError(f"LLM profile {where}: {e}") from e
+            raise
+        from .startup_checks import check_llm_client  # imports this module
+        check_llm_client(client)
+        return client
+
     profile_name = (task_value("profile") or "").strip() or None
+    fallback_names = _split_names(task_value("fallback_profiles"))
+    if profile_name in fallback_names or len(set(fallback_names)) != len(fallback_names):
+        raise ValueError(f"LLM config: {task_key('fallback_profiles')} lists a profile twice "
+                         f"or repeats the task's own profile: {fallback_names}.")
+    fallbacks = [make_client(name, *_profile_connection(config, name)) for name in fallback_names]
+
     if profile_name:
-        from .profiles import PROFILE_SECTION_PREFIX, load_profile
-        profile = load_profile(config, profile_name)
-        where = f"[{PROFILE_SECTION_PREFIX}{profile_name}]"
         ignored = [o for o in _CONNECTION_FIELDS if task_value(o) is not None]
         if ignored:
             logger.info("LLM task '%s' uses profile '%s'; its own %s keys are ignored.",
                         task, profile_name, ", ".join(key_prefix + o for o in ignored))
-        resolved = {field: profile.get(field) for field in _CONNECTION_FIELDS}
-        # Profiles have one URL key, endpoint_url; for azure it is the resource URL.
-        if resolved["endpoint_url"] and resolved["provider"] not in ("huggingface", "azure"):
-            raise ValueError(f"LLM profile {where}: endpoint_url is only used with provider "
-                             f"'huggingface' or 'azure', got provider {resolved['provider']!r}.")
-        if resolved["provider"] == "azure":
-            resolved["azure_endpoint"] = resolved.pop("endpoint_url")
-            resolved["endpoint_url"] = None
-        profile_kwargs = _parse_json_object(profile["chat_model_kwargs"],
-                                            f"{where} chat_model_kwargs", '{"reasoning_effort": "none"}')
-        profile_template = _parse_json_object(profile["chat_template_kwargs"],
-                                              f"{where} chat_template_kwargs", '{"enable_thinking": false}')
-        api_key_env = profile["api_key_env"]
+        client = make_client(profile_name, *_profile_connection(config, profile_name), fallbacks=fallbacks)
     else:
-        where = f"[{section}]"
         resolved = {field: task_value(option, fallback, required)
                     for field, (option, fallback, required) in _FIELDS.items()
                     if field in _CONNECTION_FIELDS}
-        profile_kwargs = profile_template = api_key_env = None
-
-    # Task tuning, set on the task in both styles.
-    resolved["max_tokens"] = int(task_value("max_tokens", 512))
-    resolved["temperature"] = float(task_value("temperature", 0.1))
-    resolved["chat_model_kwargs"] = _merge_chat_model_kwargs(profile_kwargs, _parse_json_object(
-        task_value("chat_model_kwargs"), task_key("chat_model_kwargs"), '{"reasoning_effort": "none"}'))
-    resolved["chat_template_kwargs"] = _parse_json_object(
-        task_value("chat_template_kwargs"), task_key("chat_template_kwargs"),
-        '{"enable_thinking": false}') or profile_template
-    if resolved["provider"] == "azure" and not _is_http_url(resolved["azure_endpoint"]):
-        key = f"{where} endpoint_url" if profile_name else task_key("azure_endpoint")
-        raise ValueError(
-            f"LLM config: {key} must be an http(s) URL when provider = azure, "
-            f"got {resolved['azure_endpoint']!r}."
-        )
-
-    # Resolve auth eagerly so a misconfigured task provider fails fast at construction.
-    auth_config = get_auth_for_generator(resolved["provider"], api_key_env)
-
-    logger.info(
-        f"LLM client for task '{task}': "
-        + (f"profile={profile_name}, " if profile_name else "")
-        + f"provider={resolved['provider']}, model={resolved['model']}"
-        + (f", chat_template_kwargs={resolved['chat_template_kwargs']}" if resolved["chat_template_kwargs"] else "")
-        + (f", chat_model_kwargs={sorted(resolved['chat_model_kwargs'])}" if resolved["chat_model_kwargs"] else "")
-    )
-    try:
-        client = LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task,
-                           profile=profile_name, **resolved)
-    except ValueError as e:
-        if profile_name:
-            raise ValueError(f"LLM profile {where}: {e}") from e
-        raise
-    from .startup_checks import check_llm_client  # imports this module
-    check_llm_client(client)
+        client = make_client(None, resolved, None, None, None, fallbacks=fallbacks)
+    if fallbacks:
+        logger.info("LLM task '%s' fallback chain: %s", task,
+                    " -> ".join(c.step_name for c in [client, *fallbacks]))
     return client
 
 
