@@ -118,8 +118,18 @@ def getconfig(configfile_path: str) -> configparser.ConfigParser:
     return config
 
 
-def get_auth_for_generator(provider: str) -> dict:
-    """Get authentication configuration for different providers"""
+def get_auth_for_generator(provider: str, api_key_env: Optional[str] = None) -> dict:
+    """Get authentication configuration for different providers.
+
+    api_key_env names the env var holding the key (an LLM profile's `api_key_env`);
+    unset = the provider's default variable below.
+    """
+    if api_key_env:
+        api_key = os.getenv(api_key_env)
+        if not api_key:
+            logger.error(f"Missing API key: env var {api_key_env} (api_key_env for provider '{provider}') is not set.")
+            raise RuntimeError(f"Missing API key: env var {api_key_env} (api_key_env for provider '{provider}') is not set.")
+        return {"api_key": api_key}
     auth_configs = {
         "openai": {"api_key": os.getenv("OPENAI_API_KEY")},
         "huggingface": {"api_key": os.getenv("HF_TOKEN")},

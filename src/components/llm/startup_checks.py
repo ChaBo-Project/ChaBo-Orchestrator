@@ -11,6 +11,9 @@ One short `GET <base_url>/models` per client, compared against its config:
 
 Plus a config-only check: INFERENCE_PROVIDER conflicting with a `:provider`
 suffix already in MODEL. Nothing here raises or blocks startup.
+
+Each base URL is fetched once per process, however many tasks and profiles use it.
+A `wake_early` endpoint (scale-to-zero) is never contacted: the check would wake it.
 """
 import logging
 from typing import List, Optional
@@ -29,6 +32,23 @@ def _fetch_models(base_url: str, api_key: str) -> list:
                          timeout=TIMEOUT_S)
     response.raise_for_status()
     return response.json()["data"]
+
+
+# (base_url, api_key) -> models list, or the exception the fetch raised.
+_models_cache: dict = {}
+
+
+def _models(base_url: str, api_key: str) -> list:
+    key = (base_url, api_key)
+    if key not in _models_cache:
+        try:
+            _models_cache[key] = _fetch_models(base_url, api_key)
+        except Exception as e:
+            _models_cache[key] = e
+    result = _models_cache[key]
+    if isinstance(result, Exception):
+        raise result
+    return result
 
 
 def _request_params(kwargs: Optional[dict]) -> dict:
@@ -111,15 +131,19 @@ def check_llm_client(client) -> List[str]:
     """Log and return config warnings for an HF client; [] for other providers."""
     if client.provider not in ("huggingface", "huggingface_router"):
         return []
+    who = f"task '{client.task}'" + (f", profile '{client.profile}'" if client.profile else "")
+    if getattr(client, "wake_early", False):
+        logger.info("LLM config check skipped for %s: wake_early endpoint is not contacted at startup.", who)
+        return []
     warnings = _suffix_conflict(client)
     base_url = str(client.chat_model.openai_api_base).rstrip("/")
     is_router = base_url == HF_ROUTER_URL
     try:
-        models = _fetch_models(base_url, client.auth_config["api_key"])
+        models = _models(base_url, client.auth_config["api_key"])
     except Exception as e:
         if is_router:
-            logger.info("LLM config check skipped for task '%s': %s unavailable (%s: %s)",
-                        client.task, base_url, type(e).__name__, e)
+            logger.info("LLM config check skipped for %s: %s unavailable (%s: %s)",
+                        who, base_url, type(e).__name__, e)
         else:
             warnings.append(f"endpoint {base_url} is not reachable ({type(e).__name__}: {e}); "
                             f"it may be paused, scaled to zero or still initializing.")
@@ -127,5 +151,5 @@ def check_llm_client(client) -> List[str]:
     if models is not None:
         warnings += _router_warnings(client, models) if is_router else _endpoint_warnings(client, models)
     for warning in warnings:
-        logger.warning("LLM config check for task '%s': %s", client.task, warning)
+        logger.warning("LLM config check for %s: %s", who, warning)
     return warnings

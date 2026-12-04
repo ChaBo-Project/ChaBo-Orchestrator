@@ -10,3 +10,4 @@ def _offline_llm_startup_checks(monkeypatch):
         raise ConnectionError("network disabled in tests")
 
     monkeypatch.setattr(startup_checks, "_fetch_models", offline)
+    monkeypatch.setattr(startup_checks, "_models_cache", {})

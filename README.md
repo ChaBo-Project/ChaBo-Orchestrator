@@ -150,7 +150,7 @@ ChaBo adds only the connection settings (key, URL, billing header).
 |---|---|---|
 | `huggingface_router` | Hosted models via `https://router.huggingface.co/v1` | `HF_TOKEN` |
 | `huggingface` | Your own endpoint: HF Inference Endpoint, vLLM or TGI, via `<url>/v1` | `HF_TOKEN` |
-| `openai`, `azure` | OpenAI, Azure AI Foundry (`AZURE_ENDPOINT`) | `OPENAI_API_KEY`, `AZURE_API_KEY` |
+| `openai`, `azure` | OpenAI, Azure AI Foundry (`AZURE_ENDPOINT`; `endpoint_url` in a profile) | `OPENAI_API_KEY`, `AZURE_API_KEY` |
 | `anthropic`, `cohere`, `mistralai` | Native APIs | `ANTHROPIC_API_KEY`, `COHERE_API_KEY`, `MISTRAL_API_KEY` |
 
 **HF router:** pick the provider after the model name: `Qwen/Qwen3.8-27B:novita`,
@@ -171,10 +171,77 @@ the answer.
 `PROVIDER = huggingface` with a hosted model ID (no URL) is deprecated: it logs
 a warning and is sent through the HF router.
 
-**Startup check:** for both HF providers, ChaBo reads `/v1/models` once at
-startup and logs a warning (never blocks) when the model or pinned provider
-isn't live, a `CHAT_MODEL_KWARGS` setting or `reasoning_effort` level isn't
-supported, `MAX_TOKENS` is above the limit, or your endpoint is unreachable.
+**Startup check:** for both HF providers, ChaBo reads `/v1/models` once per
+URL at startup and logs a warning (never blocks) when the model or pinned
+provider isn't live, a `CHAT_MODEL_KWARGS` setting or `reasoning_effort` level
+isn't supported, `MAX_TOKENS` is above the limit, or your endpoint is
+unreachable. Endpoints with `wake_early` are skipped, so a start doesn't wake them.
+
+#### LLM profiles and fallbacks
+
+Instead of repeating provider, model and keys in every task, define each model
+once as a profile and reference it from tasks. Tasks keep their own
+`max_tokens` / `temperature` (and optional `chat_model_kwargs`, merged over the
+profile's). A task with a profile ignores its own provider/model keys; tasks
+without one work as before.
+
+```ini
+[llm.qwen_novita]
+provider = huggingface_router
+model = Qwen/Qwen3.8-27B:novita
+chat_model_kwargs = {"reasoning_effort": "none"}
+
+[llm.qwen_auto]
+provider = huggingface_router
+model = Qwen/Qwen3.8-27B             # no suffix: HF picks the provider
+
+[llm.qwen_own]
+provider = huggingface
+model = Qwen/Qwen3.8-27B
+endpoint_url = https://xxxx.endpoints.huggingface.cloud
+wake_early = true
+scale_up_timeout_s = 120
+
+[generator]
+PROFILE = qwen_novita
+FALLBACK_PROFILES = qwen_auto, qwen_own
+MAX_TOKENS = 1024
+
+[input_guard]
+llm_profile = qwen_novita            # no fallback
+```
+
+| Profile key | Meaning |
+|---|---|
+| `provider`, `model` | Required, as in the provider table above |
+| `endpoint_url` | Azure resource URL (`provider = azure`) or your own HF endpoint |
+| `inference_provider`, `organization` | HF router provider suffix and `X-HF-Bill-To` |
+| `api_key_env` | Env var holding the key (default per provider, e.g. `HF_TOKEN`); lets two Azure resources use different keys |
+| `chat_model_kwargs`, `chat_template_kwargs` | As the task keys of the same name |
+| `wake_early` | Own endpoint that scales to zero: woken in the background as soon as an earlier step of the chain fails |
+| `scale_up_timeout_s` | Sends `X-Scale-Up-Timeout`, so HF holds the request while the endpoint starts instead of returning 503 |
+
+Unknown profile names, unknown keys and typos fail at startup with the section name.
+Environment overrides follow the task keys, e.g. `GENERATOR_PROFILE`,
+`GENERATOR_FALLBACK_PROFILES`, `QUERY_REWRITE_LLM_FALLBACK_PROFILES`.
+
+**Fallbacks** (`FALLBACK_PROFILES` / `llm_fallback_profiles`, any task): when a
+step fails before its first token, the next profile answers that request. An
+error after the answer has started is not retried, so an answer never mixes two
+models. Log lines show `served_by=` and `failed_steps=`. Every step of a chain
+is explicit, so to fall back from a pinned HF provider to the router's own
+choice, add a profile without the suffix (as `qwen_auto` above).
+
+**Circuit breaker:** one failure only falls back for that request. After 3
+consecutive failures a profile is skipped without a request for 5 minutes,
+then one request tests it. Breakers are per profile, shared by all tasks, and
+kept in memory per process.
+
+```ini
+[llm_fallback]
+failure_threshold = 3
+cooldown_s = 300
+```
 
 #### Metadata Filters Setup
 
@@ -300,13 +367,13 @@ Pass API keys as environment variables at runtime:
 | `OPENAI_API_KEY` | If using OpenAI | OpenAI API key |
 | `ANTHROPIC_API_KEY` | If using Anthropic | Anthropic API key |
 | `COHERE_API_KEY` | If using Cohere | Cohere API key |
-| `AZURE_API_KEY` | If using Azure OpenAI | Azure OpenAI API key (shared by all tasks) |
+| `AZURE_API_KEY` | If using Azure OpenAI | Azure OpenAI API key (shared by all tasks; a profile can name another variable with `api_key_env`) |
 | `LOG_LEVEL` | No (default `INFO`) | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
 | `LOG_TO_FILE` | No (default `false`) | `true` also writes per-process and per-request log files to `LOG_DIR` (default: console only). Startup fails if `LOG_DIR` isn't writable |
 | `LOG_DIR` | No (default `logs`) | Log file directory, and the mount point in a container (e.g. `/app/logs`) |
 | `LOG_COLOR` | No (default `auto`) | `auto`, `always` or `never` |
 
-**Azure:** every task using `provider = azure` needs its own endpoint: `[generator] AZURE_ENDPOINT` and `llm_azure_endpoint` in `[metadata_filters]` / `[query_rewriter]` / `[input_guard]` / `[output_guard]` (env: `GENERATOR_AZURE_ENDPOINT`, `FILTER_EXTRACTION_LLM_AZURE_ENDPOINT`, `QUERY_REWRITE_LLM_AZURE_ENDPOINT`, `INPUT_GUARD_LLM_AZURE_ENDPOINT`, `OUTPUT_CLASSIFICATION_LLM_AZURE_ENDPOINT`). It must be a full `https://` URL; ChaBo refuses to start otherwise, to avoid requests (and the Azure key) going to api.openai.com, the OpenAI SDK's default.
+**Azure:** every task using `provider = azure` needs its own endpoint: `[generator] AZURE_ENDPOINT` and `llm_azure_endpoint` in `[metadata_filters]` / `[query_rewriter]` / `[input_guard]` / `[output_guard]` (env: `GENERATOR_AZURE_ENDPOINT`, `FILTER_EXTRACTION_LLM_AZURE_ENDPOINT`, `QUERY_REWRITE_LLM_AZURE_ENDPOINT`, `INPUT_GUARD_LLM_AZURE_ENDPOINT`, `OUTPUT_CLASSIFICATION_LLM_AZURE_ENDPOINT`). In a profile the key is `endpoint_url`. It must be a full `https://` URL; ChaBo refuses to start otherwise, to avoid requests (and the Azure key) going to api.openai.com, the OpenAI SDK's default.
 
 **Model settings and reasoning (optional):** `[generator] CHAT_MODEL_KWARGS` and `llm_chat_model_kwargs` in the other four sections (env: `GENERATOR_CHAT_MODEL_KWARGS`, `FILTER_EXTRACTION_LLM_CHAT_MODEL_KWARGS`, …) take a JSON object that is passed unchanged to the provider's LangChain chat class, applied last so it overrides ChaBo's defaults. Any constructor argument works, e.g. `{"top_p": 0.9, "seed": 42, "max_retries": 3, "timeout": 60, "extra_body": {"top_k": 20}}`; see the [ChatOpenAI](https://python.langchain.com/api_reference/openai/chat_models/langchain_openai.chat_models.base.ChatOpenAI.html), [ChatAnthropic](https://python.langchain.com/api_reference/anthropic/chat_models/langchain_anthropic.chat_models.ChatAnthropic.html), [ChatCohere](https://python.langchain.com/api_reference/cohere/chat_models/langchain_cohere.chat_models.ChatCohere.html) and [ChatMistralAI](https://python.langchain.com/api_reference/mistralai/chat_models/langchain_mistralai.chat_models.ChatMistralAI.html) references. Reasoning models are slow and costly by default and can return an empty answer when reasoning uses up `MAX_TOKENS` (ChaBo logs a warning). To turn reasoning down:
 
