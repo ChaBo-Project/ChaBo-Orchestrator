@@ -196,3 +196,51 @@ def test_router_controlled_failure_preserves_current_logging_and_errors(monkeypa
         asyncio.run(run())
     assert ("LLM streaming failed" if streaming else "LLM call failed") in caplog.text
     assert "task=generation" in caplog.text
+
+
+def _answer_handler(content, finish_reason, streaming):
+    def handler(request):
+        if streaming:
+            chunks = [json.dumps({"id": "t", "object": "chat.completion.chunk",
+                                  "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]}),
+                      json.dumps({"id": "t", "object": "chat.completion.chunk",
+                                  "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}), "[DONE]"]
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                  content="".join("data: " + chunk + "\n\n" for chunk in chunks))
+        return httpx.Response(200, json={"id": "t", "object": "chat.completion",
+                                        "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                                                     "finish_reason": finish_reason}]})
+    return handler
+
+
+def _answer(content, finish_reason, streaming):
+    async def run():
+        handler = _answer_handler(content, finish_reason, streaming)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+                client = LLMClient(provider="huggingface_router", model="org/model", max_tokens=8,
+                                   temperature=0.0, streaming=streaming, task="generation",
+                                   chat_model_kwargs=_mock_transport(sync, transport),
+                                   auth_config={"api_key": "test-key"})
+                if streaming:
+                    return "".join([chunk async for chunk in client.astream([("user", "Q")])])
+                return await client.ainvoke([("user", "Q")])
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_empty_answer_cut_off_by_max_tokens_warns(caplog, streaming):
+    assert _answer("", "length", streaming) == ""
+    assert "empty answer because it hit max_tokens: task=generation" in caplog.text
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_reasoning_leaking_into_the_answer_warns(caplog, streaming):
+    assert _answer("\n<think>let me see</think>391", "stop", streaming).endswith("391")
+    assert "answer starts with <think>" in caplog.text
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_normal_answer_does_not_warn(caplog, streaming):
+    assert _answer("391", "stop", streaming) == "391"
+    assert "max_tokens" not in caplog.text and "<think>" not in caplog.text

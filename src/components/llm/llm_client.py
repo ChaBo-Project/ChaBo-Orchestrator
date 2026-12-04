@@ -217,6 +217,24 @@ class LLMClient:
 
     # --- Inference calls -----------------------------------------------------
 
+    def _check_answer(self, answer_start: str, output_chars: int, finish_reason) -> None:
+        """Warn about answers that point at a reasoning misconfiguration."""
+        if output_chars == 0 and finish_reason == "length":
+            logger.warning(
+                "LLM returned an empty answer because it hit max_tokens: task=%s provider=%s "
+                "model=%s max_tokens=%s. A reasoning model may have used up the budget: raise "
+                "MAX_TOKENS or turn reasoning down via CHAT_MODEL_KWARGS "
+                "(e.g. {\"reasoning_effort\": \"none\"}).",
+                self.task, self.provider, self.model, self.max_tokens,
+            )
+        if answer_start.lstrip().startswith("<think>"):
+            logger.warning(
+                "LLM answer starts with <think>: task=%s provider=%s model=%s. The model's "
+                "reasoning is reaching the answer; on a self-hosted vLLM/SGLang server, set "
+                "--reasoning-parser, or turn reasoning off via CHAT_MODEL_KWARGS.",
+                self.task, self.provider, self.model,
+            )
+
     async def ainvoke(self, messages: list) -> str:
         """Provider-agnostic LLM call using LangChain (non-streaming)."""
         llm_started = time.perf_counter()
@@ -225,6 +243,8 @@ class LLMClient:
             response = await self.chat_model.ainvoke(messages)
             # .text joins text parts of list content (e.g. Mistral thinking blocks).
             answer = response.text.strip()
+            self._check_answer(answer[:32], len(answer),
+                               (response.response_metadata or {}).get("finish_reason"))
             logger.info(
                 "LLM call completed: task=%s streaming=False duration_s=%.3f "
                 "provider=%s inference_provider=%s model=%s output_chars=%s",
@@ -262,15 +282,22 @@ class LLMClient:
         # Time to the first content chunk: separates a slow start (queueing,
         # prompt processing) from slow token output. "-" if none arrived.
         first_chunk_s = "-"
+        # Start of the answer and the final finish_reason, for _check_answer().
+        answer_start = ""
+        finish_reason = None
         try:
             logger.debug("Calling LLM with streaming")
             async for chunk in self.chat_model.astream(messages):
+                finish_reason = (chunk.response_metadata or {}).get("finish_reason") or finish_reason
                 text = chunk.text
                 if text:
                     if output_chars == 0:
                         first_chunk_s = "%.3f" % (time.perf_counter() - llm_started)
                     output_chars += len(text)
+                    if len(answer_start) < 32:
+                        answer_start += text
                     yield text
+            self._check_answer(answer_start, output_chars, finish_reason)
 
             logger.info(
                 "LLM call completed: task=%s streaming=True duration_s=%.3f "
