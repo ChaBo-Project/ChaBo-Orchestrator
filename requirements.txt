@@ -211,6 +211,8 @@ protobuf==7.36.2
     # via
     #   onnxruntime
     #   qdrant-client
+purgatory==3.0.2
+    # via -r requirements.in
 py-rust-stemmers==0.1.8
     # via fastembed
 pyarrow==26.0.1

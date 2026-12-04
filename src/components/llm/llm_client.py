@@ -102,6 +102,11 @@ class _StepTracker(AsyncCallbackHandler):
             return self.current
         return None
 
+    def skipped(self, step: str) -> None:
+        """A step whose circuit is open was skipped without a request."""
+        self.failed.append((step, "CircuitOpen"))
+        logger.info("LLM step skipped: task=%s step=%s circuit open", self.task, step)
+
     def failed_steps(self) -> str:
         return ",".join(f"{step}:{error}" for step, error in self.failed) or "-"
 
@@ -113,6 +118,7 @@ class LLMClient:
     # Class defaults, so instances made without __init__ (test doubles) behave as single clients.
     profile: Optional[str] = None
     fallbacks: tuple = ()
+    breakers = None
 
     def __init__(
         self,
@@ -132,6 +138,7 @@ class LLMClient:
         chat_model_kwargs: Optional[dict] = None,
         profile: Optional[str] = None,
         fallbacks: Optional[list] = None,
+        breakers=None,
     ):
         # Without an endpoint, ChatOpenAI defaults to api.openai.com and would send the Azure key there.
         if provider == "azure" and not _is_http_url(azure_endpoint):
@@ -169,6 +176,8 @@ class LLMClient:
         self.chat_model_kwargs = chat_model_kwargs or None
         # LLMClients tried in order when this one fails (FALLBACK_PROFILES); () = no chain.
         self.fallbacks = tuple(fallbacks or ())
+        # Circuit-breaker factory (breaker.py) shared by the chain's steps; None = no breakers.
+        self.breakers = breakers
 
         # Resolve auth from the provider's env var unless explicitly supplied.
         self.auth_config = auth_config if auth_config is not None else get_auth_for_generator(provider)
@@ -264,13 +273,23 @@ class LLMClient:
     def step_name(self) -> str:
         return self.profile or "primary"
 
-    def _runnable(self):
-        """The chat model, or the primary chained with its fallbacks (built per call, so a
-        replaced chat_model is picked up)."""
-        if not self.fallbacks:
-            return self.chat_model
-        steps = [c.chat_model.with_config(metadata={STEP_KEY: c.step_name}, run_name=c.step_name)
-                 for c in [self, *self.fallbacks]]
+    @property
+    def circuit_name(self) -> str:
+        """Breaker key: the profile (shared by every task using it), else this task's model."""
+        return self.profile or f"{self.task}.primary"
+
+    def _runnable(self, tracker: _StepTracker):
+        """The primary chained with its fallbacks, each step inside its circuit breaker
+        (built per call, so a replaced chat_model is picked up)."""
+        steps = []
+        for client in [self, *self.fallbacks]:
+            step = client.chat_model.with_config(metadata={STEP_KEY: client.step_name},
+                                                 run_name=client.step_name)
+            if self.breakers is not None:
+                from .breaker import BreakerStep
+                step = BreakerStep(step, client.step_name, client.circuit_name, self.breakers,
+                                   on_skip=tracker.skipped)
+            steps.append(step)
         return steps[0].with_fallbacks(steps[1:])
 
     def _start(self):
@@ -279,7 +298,7 @@ class LLMClient:
         if not self.fallbacks:
             return self.chat_model, {}, None
         tracker = _StepTracker(self.task)
-        return self._runnable(), {"config": {"callbacks": [tracker]}}, tracker
+        return self._runnable(tracker), {"config": {"callbacks": [tracker]}}, tracker
 
     def _served(self, tracker) -> "LLMClient":
         """The client whose step answered (self without a chain)."""
@@ -565,7 +584,8 @@ def build_llm_client(config, task: str) -> "LLMClient":
     task_template = _parse_json_object(task_value("chat_template_kwargs"),
                                        task_key("chat_template_kwargs"), '{"enable_thinking": false}')
 
-    def make_client(profile_name, resolved, profile_kwargs, profile_template, api_key_env, fallbacks=None):
+    def make_client(profile_name, resolved, profile_kwargs, profile_template, api_key_env,
+                    fallbacks=None, breakers=None):
         where = f"[llm.{profile_name}]" if profile_name else None
         resolved = {
             **resolved, "max_tokens": max_tokens, "temperature": temperature,
@@ -589,7 +609,7 @@ def build_llm_client(config, task: str) -> "LLMClient":
         )
         try:
             client = LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task,
-                               profile=profile_name, fallbacks=fallbacks, **resolved)
+                               profile=profile_name, fallbacks=fallbacks, breakers=breakers, **resolved)
         except ValueError as e:
             if profile_name:
                 raise ValueError(f"LLM profile {where}: {e}") from e
@@ -604,18 +624,23 @@ def build_llm_client(config, task: str) -> "LLMClient":
         raise ValueError(f"LLM config: {task_key('fallback_profiles')} lists a profile twice "
                          f"or repeats the task's own profile: {fallback_names}.")
     fallbacks = [make_client(name, *_profile_connection(config, name)) for name in fallback_names]
+    breakers = None
+    if fallbacks:
+        from .breaker import breaker_factory, breaker_settings
+        breakers = breaker_factory(*breaker_settings(config))
 
     if profile_name:
         ignored = [o for o in _CONNECTION_FIELDS if task_value(o) is not None]
         if ignored:
             logger.info("LLM task '%s' uses profile '%s'; its own %s keys are ignored.",
                         task, profile_name, ", ".join(key_prefix + o for o in ignored))
-        client = make_client(profile_name, *_profile_connection(config, profile_name), fallbacks=fallbacks)
+        client = make_client(profile_name, *_profile_connection(config, profile_name),
+                             fallbacks=fallbacks, breakers=breakers)
     else:
         resolved = {field: task_value(option, fallback, required)
                     for field, (option, fallback, required) in _FIELDS.items()
                     if field in _CONNECTION_FIELDS}
-        client = make_client(None, resolved, None, None, None, fallbacks=fallbacks)
+        client = make_client(None, resolved, None, None, None, fallbacks=fallbacks, breakers=breakers)
     if fallbacks:
         logger.info("LLM task '%s' fallback chain: %s", task,
                     " -> ".join(c.step_name for c in [client, *fallbacks]))
