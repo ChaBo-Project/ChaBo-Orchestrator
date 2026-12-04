@@ -93,6 +93,7 @@ class LLMClient:
         task: Optional[str] = None,
         chat_template_kwargs: Optional[dict] = None,
         chat_model_kwargs: Optional[dict] = None,
+        profile: Optional[str] = None,
     ):
         # Without an endpoint, ChatOpenAI defaults to api.openai.com and would send the Azure key there.
         if provider == "azure" and not _is_http_url(azure_endpoint):
@@ -121,6 +122,8 @@ class LLMClient:
         self.streaming = streaming
         # Task name (generation, query_rewrite, ...) shown in LLM log lines.
         self.task = task or "-"
+        # Name of the [llm.<name>] profile this client was built from; None for legacy keys.
+        self.profile = profile
         # Extra chat-template variables (e.g. {"enable_thinking": false}); None = send nothing.
         self.chat_template_kwargs = chat_template_kwargs or None
         # Any constructor argument of the provider's LangChain chat class
@@ -390,6 +393,7 @@ _FIELDS = {
     "endpoint_url":       ("endpoint_url",       None, False),
     "chat_template_kwargs": ("chat_template_kwargs", None, False),
     "chat_model_kwargs":  ("chat_model_kwargs",  None, False),
+    "profile":            ("profile",            None, False),
 }
 
 
@@ -408,45 +412,100 @@ def _resolve(config, section, option, env_var, fallback, required):
     return fallback
 
 
+# Task keys that only say how to reach a model; ignored when the task names a profile.
+_CONNECTION_FIELDS = ("provider", "model", "inference_provider", "organization",
+                      "azure_endpoint", "endpoint_url")
+
+
+def _merge_chat_model_kwargs(base: Optional[dict], override: Optional[dict]) -> Optional[dict]:
+    """Task CHAT_MODEL_KWARGS over the profile's; extra_body dicts are merged too."""
+    if not base or not override:
+        return override or base or None
+    merged = {**base, **override}
+    if isinstance(base.get("extra_body"), dict) and isinstance(override.get("extra_body"), dict):
+        merged["extra_body"] = {**base["extra_body"], **override["extra_body"]}
+    return merged
+
+
 def build_llm_client(config, task: str) -> "LLMClient":
-    """Build the self-contained LLMClient for a single task. Raises if provider/model are unset."""
+    """Build the self-contained LLMClient for a single task.
+
+    The task either names a profile (`PROFILE` / `llm_profile`, an `[llm.<name>]` section)
+    or declares provider/model itself (legacy keys). Raises if neither is set.
+    """
     if task not in TASK_CONFIG:
         raise ValueError(f"build_llm_client: unknown task {task!r}; known tasks: {list(TASK_CONFIG)}")
 
     section, key_prefix, env_prefix = TASK_CONFIG[task]
-    resolved = {}
-    for field, (option, fallback, required) in _FIELDS.items():
-        opt_name = key_prefix + option
-        env_var = env_prefix + option.upper()
-        resolved[field] = _resolve(config, section, opt_name, env_var, fallback, required)
 
-    resolved["max_tokens"] = int(resolved["max_tokens"])
-    resolved["temperature"] = float(resolved["temperature"])
+    def task_value(option, fallback=None, required=False):
+        return _resolve(config, section, key_prefix + option, env_prefix + option.upper(),
+                        fallback, required)
+
+    def task_key(option):
+        return f"[{section}] {key_prefix}{option} (or env {env_prefix}{option.upper()})"
+
+    profile_name = (task_value("profile") or "").strip() or None
+    if profile_name:
+        from .profiles import PROFILE_SECTION_PREFIX, load_profile
+        profile = load_profile(config, profile_name)
+        where = f"[{PROFILE_SECTION_PREFIX}{profile_name}]"
+        ignored = [o for o in _CONNECTION_FIELDS if task_value(o) is not None]
+        if ignored:
+            logger.info("LLM task '%s' uses profile '%s'; its own %s keys are ignored.",
+                        task, profile_name, ", ".join(key_prefix + o for o in ignored))
+        resolved = {field: profile.get(field) for field in _CONNECTION_FIELDS}
+        # Profiles have one URL key, endpoint_url; for azure it is the resource URL.
+        if resolved["endpoint_url"] and resolved["provider"] not in ("huggingface", "azure"):
+            raise ValueError(f"LLM profile {where}: endpoint_url is only used with provider "
+                             f"'huggingface' or 'azure', got provider {resolved['provider']!r}.")
+        if resolved["provider"] == "azure":
+            resolved["azure_endpoint"] = resolved.pop("endpoint_url")
+            resolved["endpoint_url"] = None
+        profile_kwargs = _parse_json_object(profile["chat_model_kwargs"],
+                                            f"{where} chat_model_kwargs", '{"reasoning_effort": "none"}')
+        profile_template = _parse_json_object(profile["chat_template_kwargs"],
+                                              f"{where} chat_template_kwargs", '{"enable_thinking": false}')
+        api_key_env = profile["api_key_env"]
+    else:
+        where = f"[{section}]"
+        resolved = {field: task_value(option, fallback, required)
+                    for field, (option, fallback, required) in _FIELDS.items()
+                    if field in _CONNECTION_FIELDS}
+        profile_kwargs = profile_template = api_key_env = None
+
+    # Task tuning, set on the task in both styles.
+    resolved["max_tokens"] = int(task_value("max_tokens", 512))
+    resolved["temperature"] = float(task_value("temperature", 0.1))
+    resolved["chat_model_kwargs"] = _merge_chat_model_kwargs(profile_kwargs, _parse_json_object(
+        task_value("chat_model_kwargs"), task_key("chat_model_kwargs"), '{"reasoning_effort": "none"}'))
     resolved["chat_template_kwargs"] = _parse_json_object(
-        resolved["chat_template_kwargs"],
-        f"[{section}] {key_prefix}chat_template_kwargs (or env {env_prefix}CHAT_TEMPLATE_KWARGS)",
-        '{"enable_thinking": false}',
-    )
-    resolved["chat_model_kwargs"] = _parse_json_object(
-        resolved["chat_model_kwargs"],
-        f"[{section}] {key_prefix}chat_model_kwargs (or env {env_prefix}CHAT_MODEL_KWARGS)",
-        '{"reasoning_effort": "none"}',
-    )
+        task_value("chat_template_kwargs"), task_key("chat_template_kwargs"),
+        '{"enable_thinking": false}') or profile_template
     if resolved["provider"] == "azure" and not _is_http_url(resolved["azure_endpoint"]):
+        key = f"{where} endpoint_url" if profile_name else task_key("azure_endpoint")
         raise ValueError(
-            f"LLM config: [{section}] {key_prefix}azure_endpoint (or env {env_prefix}AZURE_ENDPOINT) "
-            f"must be an http(s) URL when provider = azure, got {resolved['azure_endpoint']!r}."
+            f"LLM config: {key} must be an http(s) URL when provider = azure, "
+            f"got {resolved['azure_endpoint']!r}."
         )
 
     # Resolve auth eagerly so a misconfigured task provider fails fast at construction.
-    auth_config = get_auth_for_generator(resolved["provider"])
+    auth_config = get_auth_for_generator(resolved["provider"], api_key_env)
 
     logger.info(
-        f"LLM client for task '{task}': provider={resolved['provider']}, model={resolved['model']}"
+        f"LLM client for task '{task}': "
+        + (f"profile={profile_name}, " if profile_name else "")
+        + f"provider={resolved['provider']}, model={resolved['model']}"
         + (f", chat_template_kwargs={resolved['chat_template_kwargs']}" if resolved["chat_template_kwargs"] else "")
         + (f", chat_model_kwargs={sorted(resolved['chat_model_kwargs'])}" if resolved["chat_model_kwargs"] else "")
     )
-    client = LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task, **resolved)
+    try:
+        client = LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task,
+                           profile=profile_name, **resolved)
+    except ValueError as e:
+        if profile_name:
+            raise ValueError(f"LLM profile {where}: {e}") from e
+        raise
     from .startup_checks import check_llm_client  # imports this module
     check_llm_client(client)
     return client
