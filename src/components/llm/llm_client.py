@@ -446,7 +446,10 @@ def build_llm_client(config, task: str) -> "LLMClient":
         + (f", chat_template_kwargs={resolved['chat_template_kwargs']}" if resolved["chat_template_kwargs"] else "")
         + (f", chat_model_kwargs={sorted(resolved['chat_model_kwargs'])}" if resolved["chat_model_kwargs"] else "")
     )
-    return LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task, **resolved)
+    client = LLMClient(auth_config=auth_config, streaming=(task in STREAMING_TASKS), task=task, **resolved)
+    from .startup_checks import check_llm_client  # imports this module
+    check_llm_client(client)
+    return client
 
 
 def build_llm_clients(config, tasks=None) -> dict:
