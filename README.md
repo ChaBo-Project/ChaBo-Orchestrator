@@ -314,6 +314,7 @@ Pass API keys as environment variables at runtime:
 |---|---|
 | `huggingface_router`, `openai`, `azure`, `huggingface` (vLLM) | `{"reasoning_effort": "none"}` (levels depend on the model) |
 | `anthropic` | `{"reasoning_effort": "low"}` or `{"thinking": {...}}` |
+| `mistralai`, or Mistral via `huggingface_router` | `{"reasoning_effort": "low"}` for Mistral Large 4, which always reasons and rejects `none` (the HF router's model list wrongly offers `none`); some Mistral models, e.g. Mistral Medium 3.5, accept `none`. See [Mistral's docs](https://docs.mistral.ai/studio-api/conversations/reasoning/adjustable). |
 | self-hosted vLLM/SGLang | also `CHAT_TEMPLATE_KWARGS = {"enable_thinking": false}` |
 
 `CHAT_TEMPLATE_KWARGS` / `llm_chat_template_kwargs` send chat-template variables in the request body for `huggingface`, `huggingface_router`, `openai` and `azure`; other providers fail at startup if it is set. The HF router now ignores `enable_thinking`, so use `reasoning_effort` there. Whether a server honours a setting depends on the server.
