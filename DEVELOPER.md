@@ -133,8 +133,10 @@ src/
     ├── api/                                     # Frontend-agnostic HTTP surface — INFRASTRUCTURE
     │   └── openai_compat.py                    # /v1/chat/completions + /v1/models (OpenAI-compatible), shares consume_stream/process_query_streaming with Chabo-ChatUI
     ├── llm/
-    │   ├── llm_client.py                       # LLMClient (builds each provider's chat class via init_chat_model; CHAT_MODEL_KWARGS pass-through) + build_llm_client() per-task factory — EXTEND (add a provider here)
-    │   └── startup_checks.py                   # Warn-only /v1/models check for HF router and dedicated endpoints, run by build_llm_client()
+    │   ├── llm_client.py                       # LLMClient (builds each provider's chat class via init_chat_model; CHAT_MODEL_KWARGS pass-through; fallback chain via with_fallbacks, served_by/failed_steps logging, wake_early) + build_llm_client() per-task factory — EXTEND (add a provider here)
+    │   ├── profiles.py                         # [llm.<name>] profile sections: allowed keys, validation
+    │   ├── breaker.py                          # Per-profile circuit breakers for fallback chains (purgatory, [llm_fallback])
+    │   └── startup_checks.py                   # Warn-only /v1/models check for HF router and dedicated endpoints, once per URL, run by build_llm_client()
     ├── guardrails/                              # Input/output safety layer, both opt-in — INFRASTRUCTURE
     │   ├── input_guard.py                      # InputGuardClient — wraps a guard backend in a timeout, fails open
     │   ├── output_guard.py                     # OutputClassificationConfig + StreamingBlocklistFilter (streaming keyword blocklist)
@@ -328,6 +330,7 @@ that's the intended signal to go configure `instance.yaml`, not a bug.
 2. Add a branch to `LLMClient._chat_model_args()` in `llm/llm_client.py` that returns the model, the `init_chat_model` provider name and the connection arguments (API key, base URL). Other settings need no code: users pass them through `CHAT_MODEL_KWARGS`.
 3. Add the provider's auth lookup to `get_auth_for_generator()` in `utils.py`
 4. Add the provider and its API key env var to the "LLM providers" table in `README.md`
+5. Profiles and fallback chains need no change: they pass `provider` through to `LLMClient`. If the provider takes a URL, allow `endpoint_url` for it in `_profile_connection()`
 
 ### Add a new graph node
 
