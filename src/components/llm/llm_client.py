@@ -54,11 +54,11 @@ def _parse_json_object(value, where: str, example: str) -> Optional[dict]:
     return parsed or None
 
 
-def _served_model_name(endpoint_url: str, api_key: str) -> str:
+def _served_model_name(endpoint_url: str, api_key: str) -> str | None:
     """Model name an OpenAI-compatible endpoint serves, read from `<url>/v1/models`.
 
-    vLLM rejects any other name with a 404; TGI ignores the name. Falls back to
-    "tgi" when the endpoint can't answer (e.g. scaled to zero or initializing).
+    vLLM rejects any other name with a 404; TGI ignores the name.
+    Returns None when the endpoint can't answer (e.g. scaled to zero or initializing).
     """
     url = f"{_openai_base_url(endpoint_url)}/models"
     try:
@@ -67,15 +67,17 @@ def _served_model_name(endpoint_url: str, api_key: str) -> str:
         return response.json()["data"][0]["id"]
     except Exception as e:
         logger.warning(
-            "Could not read the served model name from %s (%s: %s); sending model='tgi', "
-            "which only TGI accepts. Set MODEL to the served model name and ENDPOINT_URL "
+            "Could not read the served model name from %s (%s: %s); using the TGI fallback "
+            "until discovery succeeds. Set MODEL to the served model name and ENDPOINT_URL "
             "to the endpoint URL to avoid this lookup.", url, type(e).__name__, e,
         )
-        return "tgi"
+        return None
 
 
 class LLMClient:
     """A single configured LLM endpoint (reusable across modules)"""
+
+    _needs_model_discovery = False
 
     def __init__(
         self,
@@ -207,7 +209,10 @@ class LLMClient:
         if self.endpoint_url:
             url, model = self.endpoint_url, self.model
         elif _is_http_url(self.model):
-            url, model = self.model, _served_model_name(self.model, self.auth_config["api_key"])
+            url = self.model
+            served_model = _served_model_name(url, self.auth_config["api_key"])
+            self._needs_model_discovery = served_model is None
+            model = served_model if served_model is not None else "tgi"
         else:
             logger.warning(
                 "provider 'huggingface' with a hosted model ID (%s) is deprecated: use provider "
@@ -243,10 +248,22 @@ class LLMClient:
                 self.task, self.provider, self.model,
             )
 
+    async def _retry_model_discovery(self) -> None:
+        if not self._needs_model_discovery:
+            return
+
+        served_model = await asyncio.to_thread(
+            _served_model_name, self.model, self.auth_config["api_key"]
+        )
+        if served_model is not None:
+            self.chat_model.model_name = served_model
+            self._needs_model_discovery = False
+
     async def ainvoke(self, messages: list) -> str:
         """Provider-agnostic LLM call using LangChain (non-streaming)."""
         llm_started = time.perf_counter()
         try:
+            await self._retry_model_discovery()
             logger.debug("Calling LLM without streaming")
             response = await self.chat_model.ainvoke(messages)
             # .text joins text parts of list content (e.g. Mistral thinking blocks).
@@ -294,6 +311,7 @@ class LLMClient:
         answer_start = ""
         finish_reason = None
         try:
+            await self._retry_model_discovery()
             logger.debug("Calling LLM with streaming")
             async for chunk in self.chat_model.astream(messages):
                 finish_reason = (chunk.response_metadata or {}).get("finish_reason") or finish_reason

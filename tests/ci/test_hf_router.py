@@ -164,6 +164,60 @@ def test_endpoint_http_request_goes_to_its_v1_chat_completions():
     assert body["reasoning_effort"] == "none"
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_legacy_endpoint_rediscovers_model_after_waking(monkeypatch, streaming):
+    served_model = "Qwen/Qwen3.8-27B"
+    requests = []
+    model_lookups = []
+    endpoint_awake = False
+
+    def get_models(url, **kwargs):
+        model_lookups.append(url)
+        if not endpoint_awake:
+            raise httpx.ConnectError("endpoint is asleep")
+        return httpx.Response(
+            200,
+            json={"data": [{"id": served_model}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("components.llm.llm_client.httpx.get", get_models)
+
+    answer_handler = _answer_handler("OK", "stop", streaming)
+
+    def handler(request):
+        requests.append(request)
+        return answer_handler(request)
+
+    async def run():
+        nonlocal endpoint_awake
+        with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as transport:
+                client = LLMClient(
+                    provider="huggingface",
+                    model="https://ep.example",
+                    max_tokens=8,
+                    temperature=0.0,
+                    streaming=streaming,
+                    auth_config={"api_key": "test-key"},
+                    chat_model_kwargs=_mock_transport(sync, transport),
+                )
+                endpoint_awake = True
+                messages = [("user", "Reply OK")]
+                for _ in range(2):
+                    if streaming:
+                        answer = "".join([chunk async for chunk in client.astream(messages)])
+                    else:
+                        answer = await client.ainvoke(messages)
+                    assert answer == "OK"
+
+    asyncio.run(run())
+    assert [json.loads(request.content)["model"] for request in requests] == [served_model] * 2
+    assert model_lookups == ["https://ep.example/v1/models"] * 2
+
+
 @pytest.mark.parametrize("inference_provider,model,expected", [
     ("deepinfra", "org/model", "org/model:deepinfra"),
     ("auto", "org/model", "org/model"),
