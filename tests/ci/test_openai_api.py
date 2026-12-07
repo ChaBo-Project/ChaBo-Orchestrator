@@ -138,11 +138,17 @@ def test_streamed_deltas_reassemble_into_the_same_answer_as_non_streaming():
     assert streamed == single
 
 
-def test_a_pipeline_error_event_is_surfaced_to_the_client_as_content():
-    graph = FakeGraph(events=[{"event": "error", "data": {"error": "retriever exploded"}}])
+def test_non_streaming_pipeline_error_returns_503():
+    graph = FakeGraph(events=[
+        {"event": "data", "data": "Partial answer. "},
+        {"event": "error", "data": {"error": "SIMULATED_PROVIDER_FAILURE"}},
+    ])
     client, _ = build_client(graph=graph)
-    body = client.post("/v1/chat/completions", json=ONE_TURN).json()
-    assert "retriever exploded" in body["choices"][0]["message"]["content"]
+
+    response = client.post("/v1/chat/completions", json=ONE_TURN)
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Unable to complete the request."}
 
 
 # --- request unpacking ---
