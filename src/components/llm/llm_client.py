@@ -55,11 +55,11 @@ def _parse_json_object(value, where: str, example: str) -> Optional[dict]:
     return parsed or None
 
 
-def _served_model_name(endpoint_url: str, api_key: str) -> str:
+def _served_model_name(endpoint_url: str, api_key: str) -> str | None:
     """Model name an OpenAI-compatible endpoint serves, read from `<url>/v1/models`.
 
-    vLLM rejects any other name with a 404; TGI ignores the name. Falls back to
-    "tgi" when the endpoint can't answer (e.g. scaled to zero or initializing).
+    vLLM rejects any other name with a 404; TGI ignores the name.
+    Returns None when the endpoint can't answer (e.g. scaled to zero or initializing).
     """
     url = f"{_openai_base_url(endpoint_url)}/models"
     try:
@@ -68,11 +68,11 @@ def _served_model_name(endpoint_url: str, api_key: str) -> str:
         return response.json()["data"][0]["id"]
     except Exception as e:
         logger.warning(
-            "Could not read the served model name from %s (%s: %s); sending model='tgi', "
-            "which only TGI accepts. Set MODEL to the served model name and ENDPOINT_URL "
+            "Could not read the served model name from %s (%s: %s); using the TGI fallback "
+            "until discovery succeeds. Set MODEL to the served model name and ENDPOINT_URL "
             "to the endpoint URL to avoid this lookup.", url, type(e).__name__, e,
         )
-        return "tgi"
+        return None
 
 
 # Background wake-ups of scale-to-zero endpoints: last wake per circuit, and the running
@@ -144,6 +144,8 @@ class LLMClient:
     fallbacks: tuple = ()
     breakers = None
     wake_early = False
+
+    _needs_model_discovery = False
 
     def __init__(
         self,
@@ -220,11 +222,15 @@ class LLMClient:
         logger.info(f"LLMClient initialized with provider: {self.provider}, model: {self.model}")
 
     def _build_chat_model(self) -> BaseChatModel:
-        """Build the provider's LangChain chat class through init_chat_model.
+        """Build the provider's LangChain chat class through init_chat_model."""
+        user_kwargs = dict(self.chat_model_kwargs or {})
+        model_keys = sorted({"model", "model_name"}.intersection(user_kwargs))
+        if model_keys:
+            raise ValueError(
+                f"CHAT_MODEL_KWARGS cannot set {', '.join(model_keys)}. "
+                "Select the model using MODEL or the task's model setting."
+            )
 
-        ChaBo adds only connection arguments; CHAT_MODEL_KWARGS passes any other
-        constructor argument straight through, with no mapping of our own.
-        """
         model, lc_provider, kwargs = self._chat_model_args()
         kwargs = {"temperature": self.temperature, "streaming": self.streaming, **kwargs}
         kwargs.setdefault("max_tokens", self.max_tokens)
@@ -233,8 +239,12 @@ class LLMClient:
         extra_body = dict(kwargs.pop("extra_body", None) or {})
         if self.chat_template_kwargs:
             extra_body["chat_template_kwargs"] = self.chat_template_kwargs
-        user_kwargs = dict(self.chat_model_kwargs or {})
         extra_body.update(user_kwargs.pop("extra_body", None) or {})
+        if self.provider == "azure":
+            token_limit = user_kwargs.pop("max_tokens", None)
+            if token_limit is None:
+                token_limit = self.max_tokens
+            extra_body.setdefault("max_tokens", token_limit)
         if extra_body:
             kwargs["extra_body"] = extra_body
         kwargs.update(user_kwargs)
@@ -256,7 +266,7 @@ class LLMClient:
             # Azure AI Foundry reads max_tokens from the body; the top-level field is not sent.
             return self.model, "openai", {
                 "openai_api_key": api_key, "base_url": self.azure_endpoint,
-                "max_tokens": None, "extra_body": {"max_tokens": self.max_tokens},
+                "max_tokens": None,
                 "use_responses_api": False,
             }
         if self.provider == "huggingface_router":
@@ -285,7 +295,10 @@ class LLMClient:
         if self.endpoint_url:
             url, model = self.endpoint_url, self.model
         elif _is_http_url(self.model):
-            url, model = self.model, _served_model_name(self.model, self.auth_config["api_key"])
+            url = self.model
+            served_model = _served_model_name(url, self.auth_config["api_key"])
+            self._needs_model_discovery = served_model is None
+            model = served_model if served_model is not None else "tgi"
         else:
             logger.warning(
                 "provider 'huggingface' with a hosted model ID (%s) is deprecated: use provider "
@@ -390,11 +403,23 @@ class LLMClient:
                 self.task, self.provider, self.model,
             )
 
+    async def _retry_model_discovery(self) -> None:
+        if not self._needs_model_discovery:
+            return
+
+        served_model = await asyncio.to_thread(
+            _served_model_name, self.model, self.auth_config["api_key"]
+        )
+        if served_model is not None:
+            self.chat_model.model_name = served_model
+            self._needs_model_discovery = False
+
     async def ainvoke(self, messages: list) -> str:
         """Provider-agnostic LLM call using LangChain (non-streaming)."""
         llm_started = time.perf_counter()
         runnable, call_kwargs, tracker = self._start()
         try:
+            await self._retry_model_discovery()
             logger.debug("Calling LLM without streaming")
             response = await runnable.ainvoke(messages, **call_kwargs)
             served = self._served(tracker)
@@ -448,6 +473,7 @@ class LLMClient:
         answer_start = ""
         finish_reason = None
         try:
+            await self._retry_model_discovery()
             logger.debug("Calling LLM with streaming")
             async for chunk in runnable.astream(messages, **call_kwargs):
                 finish_reason = (chunk.response_metadata or {}).get("finish_reason") or finish_reason

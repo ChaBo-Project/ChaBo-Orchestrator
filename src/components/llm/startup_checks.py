@@ -109,10 +109,21 @@ def _router_warnings(client, models: list) -> List[str]:
                             f"(supported: {supported}).")
 
     limits = [p["max_completion_tokens"] for p in candidates if p.get("max_completion_tokens")]
-    if limits and client.max_tokens > max(limits):
-        warnings.append(f"MAX_TOKENS {client.max_tokens} is above the provider's maximum "
+    token_limit = _effective_token_limit(client)
+    if limits and token_limit is not None and token_limit > max(limits):
+        warnings.append(f"MAX_TOKENS {token_limit} is above the provider's maximum "
                         f"output of {max(limits)} tokens for {model_id!r}.")
     return warnings
+
+
+def _effective_token_limit(client) -> int | None:
+    chat_model = client.chat_model
+    body = chat_model.extra_body or {}
+    limit = body.get(
+        "max_completion_tokens",
+        body.get("max_tokens", chat_model.max_tokens),
+    )
+    return limit if isinstance(limit, int) else None
 
 
 def _endpoint_warnings(client, models: list) -> List[str]:
@@ -122,8 +133,9 @@ def _endpoint_warnings(client, models: list) -> List[str]:
         return [f"MODEL {model!r} is not served by this endpoint (served: {sorted(served)}); "
                 f"requests will fail on vLLM."]
     max_len = served[model].get("max_model_len")
-    if max_len and client.max_tokens > max_len:
-        return [f"MAX_TOKENS {client.max_tokens} is above the endpoint's max_model_len {max_len}."]
+    token_limit = _effective_token_limit(client)
+    if max_len and token_limit is not None and token_limit > max_len:
+        return [f"MAX_TOKENS {token_limit} is above the endpoint's max_model_len {max_len}."]
     return []
 
 
