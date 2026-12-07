@@ -14,20 +14,24 @@ Components, each with its own status (ok / error / not_checked / skipped) and la
   circuit breakers, so a check never opens a circuit or wakes a fallback. A `wake_early`
   endpoint (scale-to-zero) is never called: its state is read through the HF Endpoints
   API (`endpoint_name` profile key). Shows which tasks use it and its circuit state.
-- api: each route this instance exposes. Its status comes from the services it uses:
-  error when Qdrant, embedding or every generation profile fails (it cannot answer);
-  other failing services (reranker, guards, a fallback) are listed under `failing`.
-  Optionally (`canary_query = true`) one real question goes through
-  /v1/chat/completions in-process, proving the whole pipeline end to end; it is real
-  traffic, so it counts toward circuit breakers like any request.
+- pipeline (opt-in, `test_query = true`): one real question through the RAG pipeline
+  (process_query_streaming, the function every answer route uses), proving the pieces
+  work together: error when retrieval fails or finds nothing, generation fails, a guard
+  blocks it, or the answer is empty. It reads the outcome the pipeline records for
+  request logging, not the answer text: a failed LLM call reaches the answer stream as
+  "Error: ..." text, which the answer routes return with HTTP 200. Real traffic: it
+  costs one answer per check and counts toward circuit breakers like any request.
+- api: each route this instance exposes. Its status comes from what it uses: error when
+  Qdrant, embedding, every generation profile or the test query fails (it cannot
+  answer); other failures (reranker, guards, a fallback) are listed under `failing`.
 
     [health]
     timeout_s = 10          # per check
     cache_s = 60            # reuse a result this long; protects the paid LLM calls
     llm_max_tokens = 1      # raise it if a reasoning setup rejects tiny limits
-    canary_query = false    # one real question through /v1/chat/completions per check
-    canary_question = What topics do your documents cover?
-    canary_timeout_s = 60
+    test_query = false      # one real question through the pipeline per check
+    test_query_question = What topics do your documents cover?
+    test_query_timeout_s = 60
 """
 import asyncio
 import logging
@@ -44,11 +48,11 @@ from .utils import _acall_hf_endpoint
 logger = logging.getLogger(__name__)
 
 SECTION = "health"
-NUMERIC_DEFAULTS = {"timeout_s": 10.0, "cache_s": 60.0, "llm_max_tokens": 1, "canary_timeout_s": 60.0}
-DEFAULT_CANARY_QUESTION = "What topics do your documents cover?"
+NUMERIC_DEFAULTS = {"timeout_s": 10.0, "cache_s": 60.0, "llm_max_tokens": 1, "test_query_timeout_s": 60.0}
+DEFAULT_TEST_QUESTION = "What topics do your documents cover?"
 
 PROBE_TEXT = "health check"
-CANARY_ROUTE = "/v1/chat/completions"
+TEST_QUERY = "pipeline.test_query"
 # HF Inference Endpoint states that still serve a request (scaledToZero wakes on demand).
 AVAILABLE_ENDPOINT_STATES = {"running", "scaledToZero", "initializing", "pending", "updating"}
 
@@ -68,11 +72,11 @@ def health_settings(config) -> dict:
         if number < 0 or (number == 0 and key != "cache_s"):
             raise ValueError(f"[{SECTION}] {key} must be a positive number, got {value!r}.")
         settings[key] = number
-    canary = (raw("canary_query") or "false").strip().lower()
-    if canary not in ("true", "false"):
-        raise ValueError(f"[{SECTION}] canary_query must be true or false, got {canary!r}.")
-    settings["canary_query"] = canary == "true"
-    settings["canary_question"] = (raw("canary_question") or "").strip() or DEFAULT_CANARY_QUESTION
+    test_query = (raw("test_query") or "false").strip().lower()
+    if test_query not in ("true", "false"):
+        raise ValueError(f"[{SECTION}] test_query must be true or false, got {test_query!r}.")
+    settings["test_query"] = test_query == "true"
+    settings["test_query_question"] = (raw("test_query_question") or "").strip() or DEFAULT_TEST_QUESTION
     return settings
 
 
@@ -96,24 +100,24 @@ def _llm_name(client) -> str:
 
 class HealthChecker:
     def __init__(self, *, retriever, llm_clients: Dict[str, Any], guard_endpoints: Dict[str, str],
-                 hf_token: Optional[str], routes: List[str], app=None,
+                 hf_token: Optional[str], routes: List[str], compiled_graph=None,
                  timeout_s: float = 10.0, cache_s: float = 60.0, llm_max_tokens: int = 1,
-                 canary_query: bool = False, canary_question: str = DEFAULT_CANARY_QUESTION,
-                 canary_timeout_s: float = 60.0):
+                 test_query: bool = False, test_query_question: str = DEFAULT_TEST_QUESTION,
+                 test_query_timeout_s: float = 60.0):
         """routes: the answer routes this instance exposes (all run the RAG pipeline);
-        app: the FastAPI app, needed only for the canary query."""
+        compiled_graph: the RAG pipeline, needed only for the test query."""
         self.retriever = retriever
         self.llm_clients = {task: c for task, c in llm_clients.items() if c is not None}
         self.guard_endpoints = {name: url for name, url in guard_endpoints.items() if url}
         self.hf_token = hf_token
         self.routes = list(routes)
-        self.app = app
+        self.compiled_graph = compiled_graph
         self.timeout_s = timeout_s
         self.cache_s = cache_s
         self.llm_max_tokens = llm_max_tokens
-        self.canary_query = canary_query and app is not None
-        self.canary_question = canary_question
-        self.canary_timeout_s = canary_timeout_s
+        self.test_query = test_query and compiled_graph is not None
+        self.test_query_question = test_query_question
+        self.test_query_timeout_s = test_query_timeout_s
         self._cached: Optional[dict] = None
         self._cached_at = 0.0
         self._lock = asyncio.Lock()
@@ -243,48 +247,74 @@ class HealthChecker:
                 result["circuit"] = circuit
         return list(results)
 
+    # --- test query -------------------------------------------------------------------
+
+    async def _run_test_query(self) -> dict:
+        """One question through the pipeline. Its outcome is read from the per-request log
+        state the pipeline records (generation / retrieval outcome), not from the answer
+        text: a failed LLM call reaches the stream as "Error: ..." answer text."""
+        from .logging_setup import RequestLogState, generation_log_context
+        from .orchestration.streaming import process_query_streaming  # imports the graph stack
+        state = RequestLogState()
+        token = generation_log_context.set(state)  # this task's own copy: other checks unaffected
+        try:
+            answer, sources = [], 0
+            async for event in process_query_streaming(self.compiled_graph, self.test_query_question,
+                                                       session_type="health"):
+                if event["type"] == "error":
+                    raise RuntimeError(f"pipeline error: {event['content']}")
+                if event["type"] == "data":
+                    answer.append(str(event["content"]))
+                elif event["type"] == "sources":
+                    sources = len(event["content"])
+        finally:
+            generation_log_context.reset(token)
+        text = "".join(answer).strip()
+        if state.blocked_by != "-":
+            raise RuntimeError(f"blocked by {state.blocked_by}")
+        if state.retrieval_outcome in ("failed", "empty"):
+            raise RuntimeError(f"retrieval {state.retrieval_outcome}")
+        if state.outcome != "succeeded":
+            raise RuntimeError(f"generation {state.outcome}" + (f": {text[:200]}" if text else ""))
+        if not text:
+            raise RuntimeError("empty answer")
+        return {"detail": {"question": self.test_query_question, "answer_chars": len(text),
+                           "sources": sources, "retrieval": state.retrieval_outcome,
+                           "documents": state.documents}}
+
     # --- APIs --------------------------------------------------------------------------
 
-    async def _canary(self) -> dict:
-        transport = httpx.ASGITransport(app=self.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://health") as http:
-            response = await http.post(CANARY_ROUTE, json={
-                "messages": [{"role": "user", "content": self.canary_question}], "stream": False})
-        response.raise_for_status()
-        answer = response.json()["choices"][0]["message"]["content"]
-        if not (answer or "").strip():
-            raise RuntimeError("empty answer")
-        return {"question": self.canary_question, "answer_chars": len(answer)}
-
-    def _apis(self, services: List[dict], llms: List[dict], canary: Optional[dict]) -> List[dict]:
+    def _apis(self, services: List[dict], llms: List[dict], test_query: Optional[dict]) -> List[dict]:
         by_name = {c["name"]: c for c in services}
         generation = self.llm_clients.get("generation")
         generation_steps = [_llm_name(c) for c in (generation, *generation.fallbacks)] if generation else []
         llm_status = {c["name"]: c["status"] for c in llms}
+        if test_query is not None:
+            by_name[TEST_QUERY] = test_query
         depends_on = [c["name"] for c in services if c["status"] != "skipped"] + generation_steps
+        depends_on += [TEST_QUERY] if test_query is not None else []
         failing = [n for n in depends_on if (by_name.get(n) or {"status": llm_status.get(n)})["status"] == "error"]
         cannot_answer = (any(by_name[n]["status"] == "error" for n in ("qdrant", "embedding"))
-                         or not any(llm_status.get(n) == "ok" for n in generation_steps))
+                         or not any(llm_status.get(n) == "ok" for n in generation_steps)
+                         or (test_query is not None and test_query["status"] == "error"))
         apis = []
         for route in self.routes:
             api = {"name": f"api{route}", "kind": "api", "status": "error" if cannot_answer else "ok",
                    "depends_on": depends_on}
             if failing:
                 api["failing"] = failing
-            if canary is not None and route == CANARY_ROUTE:
-                api["canary"] = {k: v for k, v in canary.items() if k not in ("name", "kind")}
-                if canary["status"] == "error":
-                    api["status"] = "error"
             apis.append(api)
         return apis
 
     async def _check_all(self) -> dict:
         jobs = [self._services(), self._llm_profiles()]
-        if self.canary_query:
-            jobs.append(self._timed("canary", "api", self._canary, timeout_s=self.canary_timeout_s))
+        if self.test_query:
+            jobs.append(self._timed(TEST_QUERY, "pipeline", self._run_test_query,
+                                    timeout_s=self.test_query_timeout_s))
         services, llms, *rest = await asyncio.gather(*jobs)
-        canary = rest[0] if rest else None
+        test_query = rest[0] if rest else None
         info = build_info()
         return {"checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "version": info.get("version"), "commit": info.get("commit"),
-                "components": self._apis(services, llms, canary) + services + llms}
+                "components": self._apis(services, llms, test_query) + services + llms
+                              + ([test_query] if test_query else [])}

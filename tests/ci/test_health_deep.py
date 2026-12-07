@@ -1,7 +1,7 @@
 """
 Tests for the deep health check (components/health.py): one entry per component (APIs,
 services, LLM profiles), each profile called once and outside the breakers, wake_early
-endpoints never called, the optional canary query, cache and timeouts. All dependencies
+endpoints never called, the optional test query, cache and timeouts. All dependencies
 are fakes; nothing touches the network.
 """
 import asyncio
@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
 
 import components.health as health
 import components.llm.breaker as breaker
@@ -269,38 +268,63 @@ def test_guard_endpoint_reported_and_listed_as_dependency(endpoints, monkeypatch
     assert (api["status"], api["failing"]) == ("ok", ["input_guard_endpoint"])  # guards fail open
 
 
-def _canary_app(answer="Answer.", status=200):
-    app, seen = FastAPI(), []
+class FakeGraph:
+    """Stands in for the compiled LangGraph: records outcomes the way the real nodes do,
+    then emits the custom events the real graph does."""
 
-    @app.post("/v1/chat/completions")
-    async def chat(body: dict):
-        seen.append(body)
-        if status != 200:
-            raise HTTPException(status_code=status, detail="pipeline failed")
-        return {"choices": [{"message": {"role": "assistant", "content": answer}}]}
-    return app, seen
+    def __init__(self, events, retrieval=("ok", 5), generation="succeeded", blocked=None):
+        self.events, self.states = events, []
+        self.retrieval, self.generation, self.blocked = retrieval, generation, blocked
 
-
-def test_canary_query_runs_through_the_route(endpoints):
-    app, seen = _canary_app()
-    result = check({"generation": llm("p1")}, app=app, canary_query=True, canary_question="Q?")
-    canary = component(result, "api/v1/chat/completions")["canary"]
-    assert (canary["status"], canary["question"], canary["answer_chars"]) == ("ok", "Q?", 7)
-    assert seen == [{"messages": [{"role": "user", "content": "Q?"}], "stream": False}]
-    assert "canary" not in component(result, "api/chatfed-ui-stream")
-
-
-@pytest.mark.parametrize("answer,status", [("", 200), ("x", 500)])
-def test_failed_canary_marks_the_route_as_error(endpoints, answer, status):
-    app, _ = _canary_app(answer, status)
-    api = component(check({"generation": llm("p1")}, app=app, canary_query=True), "api/v1/chat/completions")
-    assert (api["status"], api["canary"]["status"]) == ("error", "error")
+    async def astream(self, state, stream_mode=None):
+        from components.logging_setup import mark_blocked, mark_generation_outcome, mark_retrieval_outcome
+        self.states.append(state)
+        if self.blocked:
+            mark_blocked(self.blocked)
+        if self.retrieval:
+            mark_retrieval_outcome(*self.retrieval)
+        if self.generation:
+            mark_generation_outcome(self.generation)
+        for event in self.events:
+            yield event
 
 
-def test_no_canary_by_default(endpoints):
-    app, seen = _canary_app()
-    result = check({"generation": llm("p1")}, app=app)
-    assert seen == [] and "canary" not in component(result, "api/v1/chat/completions")
+ANSWERED = [{"event": "data", "data": "Answer."},
+            {"event": "final_answer", "data": {"webSources": [{"id": 1}, {"id": 2}]}}]
+
+
+def test_test_query_runs_one_question_through_the_pipeline(endpoints):
+    graph = FakeGraph(ANSWERED)
+    result = check({"generation": llm("p1")}, compiled_graph=graph, test_query=True, test_query_question="Q?")
+    entry = component(result, "pipeline.test_query")
+    assert (entry["kind"], entry["status"], entry["detail"]) == (
+        "pipeline", "ok", {"question": "Q?", "answer_chars": 7, "sources": 2, "retrieval": "ok", "documents": 5})
+    assert [s["query"] for s in graph.states] == ["Q?"]
+    api = component(result, "api/chatfed-ui-stream")
+    assert api["status"] == "ok" and api["depends_on"][-1] == "pipeline.test_query"
+
+
+@pytest.mark.parametrize("graph,error", [
+    # The generator streams an LLM failure as answer text and records the outcome.
+    (FakeGraph([{"event": "data", "data": "Error: Connection error."}], generation="failed"),
+     "RuntimeError: generation failed: Error: Connection error."),
+    (FakeGraph([{"event": "error", "data": {"error": "boom"}}]), "RuntimeError: pipeline error: boom"),
+    (FakeGraph(ANSWERED, retrieval=("failed",)), "RuntimeError: retrieval failed"),
+    (FakeGraph(ANSWERED, retrieval=("empty",)), "RuntimeError: retrieval empty"),
+    (FakeGraph([], retrieval=None, generation=None, blocked="input_guard"), "RuntimeError: blocked by input_guard"),
+    (FakeGraph([{"event": "data", "data": " "}]), "RuntimeError: empty answer"),
+])
+def test_failed_test_query_takes_the_apis_down(endpoints, graph, error):
+    result = check({"generation": llm("p1")}, compiled_graph=graph, test_query=True)
+    assert component(result, "pipeline.test_query")["error"] == error
+    api = component(result, "api/v1/chat/completions")
+    assert (api["status"], api["failing"]) == ("error", ["pipeline.test_query"])
+
+
+def test_no_test_query_by_default(endpoints):
+    graph = FakeGraph(ANSWERED)
+    result = check({"generation": llm("p1")}, compiled_graph=graph)
+    assert graph.states == [] and "pipeline.test_query" not in statuses(result)
 
 
 def test_result_is_cached(endpoints):
@@ -322,14 +346,14 @@ def _config(**values):
 
 def test_settings_defaults_and_overrides():
     assert health_settings(configparser.ConfigParser()) == {
-        "timeout_s": 10.0, "cache_s": 60.0, "llm_max_tokens": 1, "canary_timeout_s": 60.0,
-        "canary_query": False, "canary_question": "What topics do your documents cover?"}
-    settings = health_settings(_config(cache_s="0", llm_max_tokens="16", canary_query="true"))
-    assert (settings["llm_max_tokens"], settings["canary_query"]) == (16, True)
+        "timeout_s": 10.0, "cache_s": 60.0, "llm_max_tokens": 1, "test_query_timeout_s": 60.0,
+        "test_query": False, "test_query_question": "What topics do your documents cover?"}
+    settings = health_settings(_config(cache_s="0", llm_max_tokens="16", test_query="true"))
+    assert (settings["llm_max_tokens"], settings["test_query"]) == (16, True)
 
 
 @pytest.mark.parametrize("values", [{"timeout_s": "0"}, {"cache_s": "-1"}, {"llm_max_tokens": "x"},
-                                    {"canary_query": "maybe"}])
+                                    {"test_query": "maybe"}])
 def test_invalid_settings_fail(values):
     with pytest.raises(ValueError, match=r"\[health\]"):
         health_settings(_config(**values))
