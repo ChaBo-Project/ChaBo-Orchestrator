@@ -135,6 +135,40 @@ def test_endpoint_max_tokens_above_max_model_len(monkeypatch):
     assert "max_model_len 262144" in warning
 
 
+@pytest.mark.parametrize("provider,models,endpoint_url", [
+    ("huggingface_router", ROUTER_MODELS, None),
+    ("huggingface", ENDPOINT_MODELS, "https://ep.example"),
+])
+@pytest.mark.parametrize("default_limit,overrides,warning_limit", [
+    (1024, {"max_tokens": 500000}, 500000),
+    (500000, {"max_tokens": 1024}, None),
+    (1024, {"extra_body": {"max_tokens": 500000}}, 500000),
+    (1024, {"extra_body": {"max_completion_tokens": 500000}}, 500000),
+    (500000, {"max_tokens": None}, None),
+])
+def test_startup_warning_uses_effective_token_limit(
+    monkeypatch, provider, models, endpoint_url,
+    default_limit, overrides, warning_limit,
+):
+    _stub(monkeypatch, models)
+    client = LLMClient(
+        provider=provider,
+        model="Qwen/Qwen3.8-27B",
+        max_tokens=default_limit,
+        temperature=0.0,
+        endpoint_url=endpoint_url,
+        chat_model_kwargs=overrides,
+        auth_config={"api_key": "test-key"},
+    )
+
+    warnings = startup_checks.check_llm_client(client)
+
+    if warning_limit is not None:
+        assert any(f"MAX_TOKENS {warning_limit}" in warning for warning in warnings)
+    else:
+        assert warnings == []
+
+
 # --- Wiring ---------------------------------------------------------------------
 
 def test_other_providers_are_not_checked(monkeypatch):
