@@ -134,11 +134,15 @@ class LLMClient:
         logger.info(f"LLMClient initialized with provider: {self.provider}, model: {self.model}")
 
     def _build_chat_model(self) -> BaseChatModel:
-        """Build the provider's LangChain chat class through init_chat_model.
+        """Build the provider's LangChain chat class through init_chat_model."""
+        user_kwargs = dict(self.chat_model_kwargs or {})
+        model_keys = sorted({"model", "model_name"}.intersection(user_kwargs))
+        if model_keys:
+            raise ValueError(
+                f"CHAT_MODEL_KWARGS cannot set {', '.join(model_keys)}. "
+                "Select the model using MODEL or the task's model setting."
+            )
 
-        ChaBo adds only connection arguments; CHAT_MODEL_KWARGS passes any other
-        constructor argument straight through, with no mapping of our own.
-        """
         model, lc_provider, kwargs = self._chat_model_args()
         kwargs = {"temperature": self.temperature, "streaming": self.streaming, **kwargs}
         kwargs.setdefault("max_tokens", self.max_tokens)
@@ -147,8 +151,12 @@ class LLMClient:
         extra_body = dict(kwargs.pop("extra_body", None) or {})
         if self.chat_template_kwargs:
             extra_body["chat_template_kwargs"] = self.chat_template_kwargs
-        user_kwargs = dict(self.chat_model_kwargs or {})
         extra_body.update(user_kwargs.pop("extra_body", None) or {})
+        if self.provider == "azure":
+            token_limit = user_kwargs.pop("max_tokens", None)
+            if token_limit is None:
+                token_limit = self.max_tokens
+            extra_body.setdefault("max_tokens", token_limit)
         if extra_body:
             kwargs["extra_body"] = extra_body
         kwargs.update(user_kwargs)
@@ -170,7 +178,7 @@ class LLMClient:
             # Azure AI Foundry reads max_tokens from the body; the top-level field is not sent.
             return self.model, "openai", {
                 "openai_api_key": api_key, "base_url": self.azure_endpoint,
-                "max_tokens": None, "extra_body": {"max_tokens": self.max_tokens},
+                "max_tokens": None,
                 "use_responses_api": False,
             }
         if self.provider == "huggingface_router":

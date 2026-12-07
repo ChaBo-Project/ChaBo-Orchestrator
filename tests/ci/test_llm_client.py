@@ -121,6 +121,12 @@ def test_chat_model_kwargs_override_chabo_defaults():
     assert client.chat_model.max_tokens == 99
 
 
+@pytest.mark.parametrize("key", ["model", "model_name"])
+def test_chat_model_kwargs_reject_model_selection(key):
+    with pytest.raises(ValueError, match=rf"CHAT_MODEL_KWARGS.*{key}.*MODEL"):
+        _client("openai", chat_model_kwargs={key: "another-model"})
+
+
 def test_chat_model_kwargs_extra_body_merges_with_chabo_extra_body():
     client = _client("azure", chat_template_kwargs=THINKING_OFF,
                      chat_model_kwargs={"extra_body": {"top_k": 20}})

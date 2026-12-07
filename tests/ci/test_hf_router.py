@@ -106,6 +106,42 @@ def _ok_handler(requests):
     return handler
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, 8),
+        ({"max_tokens": 99}, 99),
+        ({"max_tokens": 99, "extra_body": {"max_tokens": 42}}, 42),
+    ],
+    ids=["default", "override", "explicit-body-wins"],
+)
+def test_azure_http_request_sends_one_token_limit(overrides, expected):
+    requests = []
+    transport = httpx.MockTransport(_ok_handler(requests))
+
+    with httpx.Client(transport=transport) as http_client:
+        client = LLMClient(
+            provider="azure",
+            model="test-model",
+            max_tokens=8,
+            temperature=0.0,
+            streaming=False,
+            azure_endpoint="https://azure.example/openai/v1/",
+            auth_config={"api_key": "test-key"},
+            chat_model_kwargs={"http_client": http_client, **overrides},
+        )
+        client.chat_model.invoke([("user", "Reply OK")])
+
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    limits = {
+        key: body[key]
+        for key in ("max_tokens", "max_completion_tokens")
+        if key in body
+    }
+    assert limits == {"max_tokens": expected}
+
+
 def test_endpoint_http_request_goes_to_its_v1_chat_completions():
     requests = []
 
