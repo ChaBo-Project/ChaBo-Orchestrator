@@ -174,6 +174,7 @@ class LLMClient:
     fallbacks: tuple = ()
     breakers = None
     wake_early = False
+    endpoint_name: Optional[str] = None
 
     _needs_model_discovery = False
 
@@ -198,6 +199,7 @@ class LLMClient:
         breakers=None,
         wake_early: bool = False,
         scale_up_timeout_s: Optional[int] = None,
+        endpoint_name: Optional[str] = None,
     ):
         # Without an endpoint, ChatOpenAI defaults to api.openai.com and would send the Azure key there.
         if provider == "azure" and not _is_http_url(azure_endpoint):
@@ -213,6 +215,12 @@ class LLMClient:
         if (wake_early or scale_up_timeout_s) and not (provider == "huggingface" and endpoint_url):
             raise ValueError("wake_early and scale_up_timeout_s are only used with a dedicated "
                              "endpoint (provider 'huggingface' with endpoint_url).")
+        if endpoint_name and not wake_early:
+            raise ValueError("endpoint_name is only used with wake_early = true: /health/deep "
+                             "reads that endpoint's state instead of calling it.")
+        if endpoint_name and len([p for p in endpoint_name.split("/") if p]) != 2:
+            raise ValueError(f"endpoint_name must be <namespace>/<name> (e.g. my-org/qwen-endpoint), "
+                             f"got {endpoint_name!r}.")
         if chat_template_kwargs and provider not in CHAT_TEMPLATE_KWARGS_PROVIDERS:
             raise ValueError(
                 f"chat_template_kwargs is not supported for provider {provider!r} "
@@ -244,6 +252,8 @@ class LLMClient:
         # fails, and requests ask the HF proxy to hold them while it starts.
         self.wake_early = bool(wake_early)
         self.scale_up_timeout_s = scale_up_timeout_s
+        # HF Inference Endpoint <namespace>/<name>: health checks read its state, never call it.
+        self.endpoint_name = endpoint_name or None
 
         # Resolve auth from the provider's env var unless explicitly supplied.
         self.auth_config = auth_config if auth_config is not None else get_auth_for_generator(provider)
@@ -680,6 +690,7 @@ def _profile_connection(config, name: str) -> tuple:
     resolved["wake_early"] = _profile_bool(profile["wake_early"], f"{where} wake_early")
     resolved["scale_up_timeout_s"] = _profile_seconds(profile["scale_up_timeout_s"],
                                                       f"{where} scale_up_timeout_s")
+    resolved["endpoint_name"] = profile["endpoint_name"]
     return resolved, kwargs, template, profile["api_key_env"]
 
 

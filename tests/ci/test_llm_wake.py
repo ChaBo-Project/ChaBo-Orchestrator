@@ -130,10 +130,10 @@ OWN = {"provider": "huggingface", "model": "org/m", "endpoint_url": "https://own
 
 
 def test_profile_keys_reach_the_client(_env):
-    client = build_llm_client(_config({**OWN, "wake_early": "true", "scale_up_timeout_s": "120"}),
-                              "generation")
+    client = build_llm_client(_config({**OWN, "wake_early": "true", "scale_up_timeout_s": "120",
+                                       "endpoint_name": "my-org/own"}), "generation")
     own = client.fallbacks[0]
-    assert (own.wake_early, own.scale_up_timeout_s) == (True, 120)
+    assert (own.wake_early, own.scale_up_timeout_s, own.endpoint_name) == (True, 120, "my-org/own")
     assert own.chat_model.default_headers == {"X-Scale-Up-Timeout": "120"}
 
 
@@ -142,6 +142,9 @@ def test_profile_keys_reach_the_client(_env):
     ({**OWN, "scale_up_timeout_s": "0"}, r"\[llm.own\] scale_up_timeout_s must be a positive"),
     ({"provider": "huggingface_router", "model": "org/m", "wake_early": "true"},
      r"\[llm.own\]: wake_early and scale_up_timeout_s are only used with a dedicated endpoint"),
+    ({**OWN, "endpoint_name": "my-org/own"}, r"\[llm.own\]: endpoint_name is only used with wake_early"),
+    ({**OWN, "wake_early": "true", "endpoint_name": "own"},
+     r"\[llm.own\]: endpoint_name must be <namespace>/<name>"),
 ])
 def test_invalid_wake_settings_fail_at_startup(_env, own, error):
     with pytest.raises(ValueError, match=error):

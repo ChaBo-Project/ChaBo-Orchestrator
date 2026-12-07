@@ -202,6 +202,7 @@ model = Qwen/Qwen3.8-27B
 endpoint_url = https://xxxx.endpoints.huggingface.cloud
 wake_early = true
 scale_up_timeout_s = 120
+endpoint_name = my-org/qwen-own        # optional: lets /health/deep read its state
 
 [generator]
 PROFILE = qwen_novita
@@ -221,6 +222,7 @@ llm_profile = qwen_novita            # no fallback
 | `chat_model_kwargs`, `chat_template_kwargs` | As the task keys of the same name |
 | `wake_early` | Own endpoint that scales to zero: woken in the background as soon as an earlier step of the chain fails |
 | `scale_up_timeout_s` | Sends `X-Scale-Up-Timeout`, so HF holds the request while the endpoint starts instead of returning 503 |
+| `endpoint_name` | `<namespace>/<name>` of a `wake_early` endpoint; `/health/deep` reads its state through the HF Endpoints API instead of calling it |
 
 Unknown profile names, unknown keys and typos fail at startup with the section name.
 Environment overrides follow the task keys, e.g. `GENERATOR_PROFILE`,
