@@ -547,11 +547,37 @@ The `metadata` dict inside `payload` is where filterable fields live (see Metada
 |----------|--------|-------------|
 | `/` | GET | API information |
 | `/health` | GET | Health check; also reports the running `version` and `commit` (`dev`/`unknown` outside a release image) |
+| `/health/deep` | GET | Whether each piece of the instance's infrastructure is serving; only with `HEALTH_API_KEY` set (see below) |
 | `/docs` | GET | Interactive API documentation |
 | `/v1/chat/completions` | POST | OpenAI-compatible chat, streaming or single response |
 | `/v1/models` | GET | OpenAI-compatible model listing (frontend discovery) |
 | `/chatfed-ui-stream` | POST | Text query streaming (LangServe — ChatUI) |
 | `/chatfed-with-file-stream` | POST | File upload + query streaming (LangServe — ChatUI) |
+
+### Deep health check
+
+`/health` only says the process is up. `/health/deep` checks whether each piece of the
+instance's infrastructure is serving, one entry per component, each with its own status
+(`ok`, `error`, `not_checked`, `skipped`), latency and error. There is no overall verdict:
+a dashboard groups the entries.
+
+It is off unless the `HEALTH_API_KEY` env var is set, and returns 404 without the matching
+`X-Health-Token` header:
+
+```bash
+curl -H "X-Health-Token: $HEALTH_API_KEY" http://localhost:7860/health/deep
+```
+
+| Kind | Components | How |
+|---|---|---|
+| `service` | `qdrant`, `embedding`, `reranker`, guard classifier endpoints | Collection status and point count; one real embedding and rerank call; `GET /v1/models` on guard endpoints |
+| `llm` | `llm.<profile>`, each profile once (`llm.<task>.primary` without profiles) | One real call with `max_tokens = 1` to the profile's API, outside the fallback chain and its circuit breakers. Shows provider, model, the tasks using it and its circuit state. A `wake_early` endpoint is never called: its state comes from the HF Endpoints API (`endpoint_name` profile key), or it is `not_checked` |
+| `pipeline` | `pipeline.test_query` (opt-in) | One real question through the RAG pipeline; error when retrieval fails or finds nothing, generation fails, a guard blocks it or the answer is empty |
+| `api` | every answer route this instance exposes | `error` when Qdrant, embedding, every generation profile or the test query fails; other failures (reranker, guards, one fallback) are listed under `failing` |
+
+Every check costs real calls (one short LLM call per profile; with `test_query`, one full
+answer), so results are cached for `[health] cache_s` seconds. Settings are in the
+commented `[health]` section of `params.cfg`.
 
 ### Connecting a frontend
 
