@@ -127,8 +127,9 @@ def get_auth_for_generator(provider: str, api_key_env: Optional[str] = None) -> 
     if api_key_env:
         api_key = os.getenv(api_key_env)
         if not api_key:
-            logger.error(f"Missing API key: env var {api_key_env} (api_key_env for provider '{provider}') is not set.")
-            raise RuntimeError(f"Missing API key: env var {api_key_env} (api_key_env for provider '{provider}') is not set.")
+            raise RuntimeError(
+                "Missing API key. Check the environment variable configured by api_key_env."
+            )
         return {"api_key": api_key}
     auth_configs = {
         "openai": {"api_key": os.getenv("OPENAI_API_KEY")},

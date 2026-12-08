@@ -79,10 +79,17 @@ def test_api_key_env_selects_the_key(monkeypatch):
     assert build_llm_client(config, "generation").chat_model.openai_api_key.get_secret_value() == "team2-key"
 
 
-def test_missing_api_key_env_fails_naming_the_variable():
-    config = _config({"profile": "qwen"}, qwen={**ROUTER_PROFILE, "api_key_env": "NOT_SET_ANYWHERE"})
-    with pytest.raises(RuntimeError, match="env var NOT_SET_ANYWHERE"):
+def test_missing_api_key_env_reports_config_setting(monkeypatch):
+    monkeypatch.delenv("NOT_SET_ANYWHERE", raising=False)
+    config = _config(
+        {"profile": "qwen"},
+        qwen={**ROUTER_PROFILE, "api_key_env": "NOT_SET_ANYWHERE"},
+    )
+
+    with pytest.raises(RuntimeError, match="configured by api_key_env") as error:
         build_llm_client(config, "generation")
+
+    assert "NOT_SET_ANYWHERE" not in str(error.value)
 
 
 @pytest.mark.parametrize("profiles,error", [
