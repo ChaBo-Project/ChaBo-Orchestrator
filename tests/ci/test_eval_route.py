@@ -17,12 +17,14 @@ class Graph:
     """Fake compiled graph: astream(stream_mode=["custom", "values"]) like LangGraph."""
 
     def __init__(self, answer="The silver award [1].", documents=(DOC,), error=None,
-                 metadata=None, guard_blocked=False, raises=None, final_answer=None):
+                 metadata=None, guard_blocked=False, raises=None, final_answer=None,
+                 answer_chunks=None):
         self.calls = []
         self.answer, self.documents, self.error = answer, list(documents), error
         self.metadata = {"retrieval_success": True} if metadata is None else metadata
         self.guard_blocked, self.raises = guard_blocked, raises
         self.final_answer = final_answer
+        self.answer_chunks = answer_chunks
 
     async def astream(self, state, stream_mode):
         assert stream_mode == ["custom", "values"]
@@ -34,7 +36,8 @@ class Graph:
         if self.error:
             yield "custom", {"event": "error", "data": {"error": self.error}}
         elif self.answer:
-            yield "custom", {"event": "data", "data": self.answer}
+            for chunk in self.answer_chunks or (self.answer,):
+                yield "custom", {"event": "data", "data": chunk}
             yield "custom", {"event": "final_answer",
                              "data": {"text": self.final_answer or self.answer, "webSources": []}}
 
@@ -116,4 +119,28 @@ def test_input_guard_block_is_blocked():
 def test_output_blocklist_withholds_the_answer():
     blocklist = compile_blocklist({"en": ["silver"]})
     body = post(Graph(), blocklist=blocklist).json()
+    assert (body["status"], body["answer"]) == ("blocked", None)
+
+
+@pytest.mark.parametrize("ending", ["silver.", "silver"])
+def test_empty_blocklist_notice_withholds_the_answer(ending):
+    blocklist = compile_blocklist({"en": ["silver"]})
+    graph = Graph(answer_chunks=("Here is the result. ", ending))
+
+    body = post(graph, blocklist=blocklist, blocklist_notice="").json()
+
+    assert (body["status"], body["answer"]) == ("blocked", None)
+
+
+def test_output_classifier_withholds_the_answer(monkeypatch):
+    from test_stream_consumer import FlaggingClassifier
+
+    classifier = FlaggingClassifier("silver")
+    monkeypatch.setattr(
+        "components.api.eval_route.make_output_classifier",
+        lambda _config: classifier,
+    )
+
+    body = post(Graph()).json()
+
     assert (body["status"], body["answer"]) == ("blocked", None)

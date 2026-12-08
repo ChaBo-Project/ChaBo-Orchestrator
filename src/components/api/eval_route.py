@@ -105,10 +105,11 @@ def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response
         final_state: Dict[str, Any] = {}
         renderer = EvalRenderer()
         try:
+            output_filter = make_output_filter(blocklist, blocklist_notice)
             async for _ in consume_stream(
                 process_query_streaming(graph, request.question, session_type="eval",
                                         final_state=final_state),
-                make_output_filter(blocklist, blocklist_notice),
+                output_filter,
                 make_output_classifier(classification_config),
                 renderer,
             ):
@@ -119,7 +120,10 @@ def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response
 
         # The streamed text, without footnote or sources. None when an output guard
         # withheld the answer, so a withheld answer is never scored as a real one.
-        answer = None if renderer.withheld else ("".join(renderer.parts).strip() or None)
+        output_blocked = renderer.withheld or (
+            output_filter is not None and output_filter.blocked
+        )
+        answer = None if output_blocked else ("".join(renderer.parts).strip() or None)
         error_message = renderer.error_message
 
         chunks = [
@@ -132,7 +136,7 @@ def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response
         metadata = final_state.get("metadata", {})
         retrieval_success = metadata.get("retrieval_success")
 
-        if final_state.get("guard_blocked") or renderer.withheld:
+        if final_state.get("guard_blocked") or output_blocked:
             status = "blocked"
         elif error_message is not None:
             status = "error"
