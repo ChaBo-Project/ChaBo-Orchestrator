@@ -92,6 +92,38 @@ class Chain:
         return context.state, context.failure_count
 
 
+def test_closing_breaker_step_closes_provider_stream():
+    async def run():
+        closed = False
+
+        async def provider_chunks():
+            nonlocal closed
+            try:
+                yield "first chunk"
+                yield "second chunk"
+            finally:
+                closed = True
+
+        provider_stream = provider_chunks()
+
+        class FakeProvider:
+            def astream(self, input, config=None, **kwargs):
+                return provider_stream
+
+        step = breaker.BreakerStep(
+            FakeProvider(), "p1", "p1", breaker.breaker_factory(3, 300)
+        )
+        stream = step.astream(QUESTION)
+        try:
+            assert await anext(stream) == "first chunk"
+            await stream.aclose()
+            assert closed, "Closing the wrapper left the provider stream open"
+        finally:
+            await provider_stream.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_one_failure_falls_back_for_that_request_only(streaming):
     chain = Chain(streaming)

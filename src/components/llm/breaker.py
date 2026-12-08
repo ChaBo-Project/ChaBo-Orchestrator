@@ -17,6 +17,7 @@ task using it; state lives in this process's memory.
 """
 import asyncio
 import logging
+from contextlib import aclosing
 from typing import Callable, Optional
 
 from langchain_core.runnables import Runnable
@@ -101,17 +102,17 @@ class BreakerStep(Runnable):
 
     async def astream(self, input, config=None, **kwargs):
         breaker = await self.factory.get_breaker(self.circuit)
-        stream = self.inner.astream(input, config, **kwargs)
-        try:
-            async with breaker:
-                try:
-                    first = await anext(stream)
-                except StopAsyncIteration:
-                    return
-        except OpenedState:
-            await stream.aclose()
-            self._skipped()
-            raise
-        yield first
-        async for chunk in stream:
-            yield chunk
+        async with aclosing(self.inner.astream(input, config, **kwargs)) as stream:
+            try:
+                async with breaker:
+                    try:
+                        first = await anext(stream)
+                    except StopAsyncIteration:
+                        return
+            except OpenedState:
+                self._skipped()
+                raise
+
+            yield first
+            async for chunk in stream:
+                yield chunk
