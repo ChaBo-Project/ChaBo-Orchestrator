@@ -199,3 +199,17 @@ def test_repeated_profiles_in_a_chain_fail_at_startup(_env, fallbacks):
 def test_unknown_fallback_profile_fails_at_startup(_env):
     with pytest.raises(ValueError, match=r"LLM profile 'typo' not found"):
         build_llm_client(_config({"profile": "novita", "fallback_profiles": "auto, typo"}), "generation")
+
+
+def test_failed_step_is_not_reported_as_served_after_fallback_is_skipped():
+    from components.llm.llm_client import STEP_KEY, _StepTracker
+
+    async def run():
+        tracker = _StepTracker("generation")
+        await tracker.on_chat_model_start(None, [], metadata={STEP_KEY: "p1"})
+        await tracker.on_llm_error(RuntimeError("simulated failure"))
+        tracker.skipped("p2")
+
+        assert tracker.served_by() is None
+
+    asyncio.run(run())

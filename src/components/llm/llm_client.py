@@ -117,6 +117,7 @@ class _StepTracker(AsyncCallbackHandler):
                            self.task, self.current, type(error).__name__, error)
             if self.on_failure:
                 self.on_failure(self.current)
+            self.current = None
 
     def served_by(self) -> Optional[str]:
         """The step that answered; None before an answer or when every step failed."""
