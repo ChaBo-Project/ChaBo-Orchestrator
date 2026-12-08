@@ -327,8 +327,10 @@ class LLMClient:
 
     @property
     def circuit_name(self) -> str:
-        """Breaker key: the profile (shared by every task using it), else this task's model."""
-        return self.profile or f"{self.task}.primary"
+        """Share breaker state by profile name or by legacy task."""
+        if self.profile:
+            return f"profile:{self.profile}"
+        return f"legacy:{self.task}.primary"
 
     def _runnable(self, tracker: _StepTracker):
         """The primary chained with its fallbacks, each step inside its circuit breaker
@@ -732,6 +734,12 @@ def build_llm_client(config, task: str) -> "LLMClient":
 
     profile_name = (task_value("profile") or "").strip() or None
     fallback_names = _split_names(task_value("fallback_profiles"))
+    if profile_name is None and "primary" in fallback_names:
+        raise ValueError(
+            f"LLM config: {task_key('fallback_profiles')} includes 'primary', "
+            "which is reserved for the legacy task's main model. "
+            "Rename the fallback profile."
+        )
     if profile_name in fallback_names or len(set(fallback_names)) != len(fallback_names):
         raise ValueError(f"LLM config: {task_key('fallback_profiles')} lists a profile twice "
                          f"or repeats the task's own profile: {fallback_names}.")

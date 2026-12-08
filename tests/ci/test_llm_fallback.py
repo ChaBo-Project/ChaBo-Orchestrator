@@ -181,6 +181,34 @@ def test_legacy_task_can_have_fallback_profiles(_env):
     assert (client.step_name, [c.step_name for c in client.fallbacks]) == ("primary", ["auto"])
 
 
+def test_legacy_task_rejects_primary_as_fallback(_env):
+    config = _config({
+        "provider": "huggingface_router",
+        "model": "org/legacy",
+        "fallback_profiles": "primary",
+    })
+    config["llm.primary"] = {
+        "provider": "huggingface_router",
+        "model": "org/backup",
+    }
+
+    with pytest.raises(ValueError, match=r"'primary'.*legacy.*Rename"):
+        build_llm_client(config, "generation")
+
+
+def test_named_task_allows_primary_as_fallback(_env):
+    config = _config({"profile": "novita", "fallback_profiles": "primary"})
+    config["llm.primary"] = {
+        "provider": "huggingface_router",
+        "model": "org/backup",
+    }
+
+    client = build_llm_client(config, "generation")
+
+    assert client.step_name == "novita"
+    assert [fallback.step_name for fallback in client.fallbacks] == ["primary"]
+
+
 def test_fallback_profiles_env_var_and_other_tasks(_env, monkeypatch):
     monkeypatch.setenv("QUERY_REWRITE_LLM_FALLBACK_PROFILES", "own")
     config = _config({"profile": "novita"}, query_rewriter={"llm_profile": "novita",
@@ -213,3 +241,19 @@ def test_failed_step_is_not_reported_as_served_after_fallback_is_skipped():
         assert tracker.served_by() is None
 
     asyncio.run(run())
+
+
+def test_legacy_and_named_profile_have_distinct_circuit_keys():
+    handler = _handler({}, [])
+    with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
+        transport = httpx.MockTransport(handler)
+
+        async def run():
+            async with httpx.AsyncClient(transport=transport) as async_client:
+                clients = (sync, async_client)
+                legacy = _client("m1", None, clients, False)
+                fallback = _client("m2", "generation.primary", clients, False)
+
+                assert legacy.circuit_name != fallback.circuit_name
+
+        asyncio.run(run())

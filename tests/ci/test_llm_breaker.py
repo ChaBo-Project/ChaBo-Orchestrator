@@ -85,7 +85,7 @@ class Chain:
         self.requests.clear()
         return asyncio.run(run())
 
-    def state(self, circuit="p1"):
+    def state(self, circuit="profile:p1"):
         async def get():
             return (await self.factory.get_breaker(circuit)).context
         context = asyncio.run(get())
@@ -141,7 +141,7 @@ def test_threshold_failures_open_the_circuit_and_skip_the_step(caplog, streaming
     for _ in range(3):
         assert (chain.call(), chain.requests) == ("m2 OK", ["m1", "m2"])
     assert chain.state()[0] == "opened"
-    assert "LLM circuit opened: step=p1" in caplog.text
+    assert "LLM circuit opened: step=profile:p1" in caplog.text
 
     with caplog.at_level(logging.INFO):
         assert (chain.call(), chain.requests) == ("m2 OK", ["m2"])  # no request to m1
@@ -176,8 +176,8 @@ def test_after_the_cooldown_one_request_tests_the_step(caplog, clock, streaming)
     chain.status.clear()
     assert (chain.call(), chain.requests) == ("m1 OK", ["m1"])
     assert chain.state() == ("closed", 0)
-    assert "LLM circuit half-open: step=p1" in caplog.text
-    assert "LLM circuit closed: step=p1 answers again." in caplog.text
+    assert "LLM circuit half-open: step=profile:p1" in caplog.text
+    assert "LLM circuit closed: step=profile:p1 answers again." in caplog.text
 
 
 def test_closing_the_stream_mid_answer_is_not_a_failure():
@@ -236,7 +236,7 @@ def test_cancelling_before_the_first_chunk_is_not_a_failure(streaming):
                     else clients[0].ainvoke(QUESTION))
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(call, 0.05)  # like the guard timeout
-        return (await factory.get_breaker("p1")).context
+        return (await factory.get_breaker(clients[0].circuit_name)).context
 
     context = asyncio.run(run())
     assert (context.state, context.failure_count) == ("closed", 0)
@@ -280,10 +280,10 @@ def test_tasks_share_breakers_per_profile_and_only_chains_get_them(_env):
                      input_guard={"llm_profile": "a"})
     generation, rewrite = build_llm_client(config, "generation"), build_llm_client(config, "query_rewrite")
     assert generation.breakers is rewrite.breakers is not None
-    assert (generation.circuit_name, rewrite.circuit_name) == ("a", "b")
+    assert (generation.circuit_name, rewrite.circuit_name) == ("profile:a", "profile:b")
     assert build_llm_client(config, "input_guard").breakers is None
 
 
 def test_legacy_primaries_get_a_circuit_per_task(_env):
     config = _config(generator={"provider": "huggingface_router", "model": "org/x", "fallback_profiles": "b"})
-    assert build_llm_client(config, "generation").circuit_name == "generation.primary"
+    assert build_llm_client(config, "generation").circuit_name == "legacy:generation.primary"
