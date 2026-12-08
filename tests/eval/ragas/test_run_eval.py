@@ -37,6 +37,57 @@ def test_success_passes_through():
     assert asyncio.run(go())["status"] == "ok"
 
 
+def test_run_records_rewrite_and_filters_in_case_files(tmp_path, monkeypatch):
+    import csv
+    from types import SimpleNamespace
+
+    import run_eval
+    from run_record import write_cases_csv, write_cases_jsonl
+
+    details = {
+        "query_rewrite": "Which award was given in 2024?",
+        "rewriter_fallback_used": True,
+        "metadata_filters": {"year": 2024},
+        "applied_filters": {},
+        "filters_narrowed": False,
+    }
+
+    async def fake_run_case(_client, _endpoint, _token, question):
+        response = {"status": "ok", "answer": "Silver", "retrieved_contexts": []}
+        if question == "old route":
+            return response
+        if question == "spreadsheet text":
+            return {**response, **details, "query_rewrite": "=2+2"}
+        return {**response, **details}
+
+    monkeypatch.setattr(run_eval, "run_case", fake_run_case)
+    cases = [
+        SimpleNamespace(case_id=i, question=question, expected_answer="Silver", should_be_answered=True)
+        for i, question in enumerate(("new route", "old route", "spreadsheet text"), start=1)
+    ]
+    results = asyncio.run(run_eval.run_testset("https://eval.example", "tok", cases))
+
+    jsonl_path = tmp_path / "cases.jsonl"
+    csv_path = tmp_path / "cases.csv"
+    write_cases_jsonl(results, str(jsonl_path))
+    write_cases_csv(results, str(csv_path))
+
+    jsonl_rows = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert {key: jsonl_rows[0][key] for key in details} == details
+    assert all(jsonl_rows[1][key] is None for key in details)
+    assert jsonl_rows[2]["query_rewrite"] == "=2+2"
+
+    with csv_path.open(encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert rows[0]["query_rewrite"] == details["query_rewrite"]
+    assert rows[0]["rewriter_fallback_used"] == "True"
+    assert json.loads(rows[0]["metadata_filters"]) == {"year": 2024}
+    assert json.loads(rows[0]["applied_filters"]) == {}
+    assert rows[0]["filters_narrowed"] == "False"
+    assert all(rows[1][key] == "" for key in details)
+    assert rows[2]["query_rewrite"] == "'=2+2"
+
+
 def _patch_pipeline(monkeypatch):
     import run_eval
 

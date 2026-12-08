@@ -36,7 +36,8 @@ from container_runner import ContainerError, temp_container
 from eval_config import load_config
 from judge import build_judge, resolve_judge_model, UnsupportedJudgeProviderError
 from run_record import (
-    append_runs_csv, build_manifest, summarize, test_set_hash, write_cases_csv, write_cases_jsonl,
+    RETRIEVAL_DETAIL_FIELDS, append_runs_csv, build_manifest, summarize, test_set_hash,
+    write_cases_csv, write_cases_jsonl,
 )
 from scoring import build_metrics, score_testset
 from testset import load_testset
@@ -218,6 +219,7 @@ async def run_testset(endpoint: str, token: str, cases: List) -> List[Dict[str, 
                 "status": result.get("status", "error"),
                 "error": result.get("error"),
                 "instance": result.get("instance"),
+                **{field: result.get(field) for field in RETRIEVAL_DETAIL_FIELDS},
             })
     return results
 

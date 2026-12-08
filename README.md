@@ -701,6 +701,8 @@ JUDGE_TEMPERATURE = 0.1
 
 RAGAS asks the judge for strict structured (JSON) output, so use a capable model, and an inference provider that supports tool calling / JSON output. Try a new judge with `--limit 2` first: cases it cannot score are reported as `scoring_error` in `cases.jsonl` and counted in `summary.json`.
 
+Case results record the rewritten question, whether rewriting fell back to the original, the requested and applied metadata filters, and whether retrieval narrowed the filters. Filter objects appear as JSON in `cases.csv`. Older deployments that do not return these details leave the CSV cells blank and record null values in `cases.jsonl`.
+
 ### Filter Ground Truth Checking
 
 When running with `--filters`, the extracted filters are automatically compared against `expected_filters` from `test_questions.py`. Two files are produced:

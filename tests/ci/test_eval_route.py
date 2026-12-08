@@ -86,6 +86,29 @@ def test_answer_is_the_streamed_text_not_the_cleaned_final_answer():
     assert post(graph).json()["answer"] == "As (Document 1) says, silver."
 
 
+def test_eval_records_rewrite_and_filters_from_final_graph_state():
+    details = {
+        "query_rewrite": "Which award was given in 2024?",
+        "rewriter_fallback_used": False,
+        "metadata_filters": {"year": 2024, "category": "training"},
+        "applied_filters": {"year": 2024},
+        "filters_narrowed": True,
+    }
+
+    class GraphWithDetails(Graph):
+        async def astream(self, state, stream_mode):
+            async for mode, value in super().astream(state, stream_mode):
+                if mode == "values":
+                    value = {**value, **details}
+                yield mode, value
+
+    body = post(GraphWithDetails()).json()
+
+    assert {key: body[key] for key in details} == details
+    absent = post(Graph()).json()
+    assert all(absent[key] is None for key in details)
+
+
 def test_no_context_when_retrieval_succeeded_empty():
     assert post(Graph(documents=())).json()["status"] == "no_context"
 
