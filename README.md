@@ -163,7 +163,8 @@ times by the OpenAI SDK before failing.
 **Your own endpoint:** set `MODEL` to the served model name and `ENDPOINT_URL`
 to the endpoint (`llm_endpoint_url` in the other sections). vLLM rejects any
 other model name. `MODEL = <endpoint URL>` alone still works: the served name
-is read from `<url>/v1/models` at startup. vLLM is recommended (HF's default
+is read from `<url>/v1/models` at startup, or on the first request if the
+endpoint is asleep. vLLM is recommended (HF's default
 engine). For reasoning models, keep `--reasoning-parser` in its server
 arguments (HF's default sets it); without it the model's `<think>` text reaches
 the answer.
@@ -172,9 +173,10 @@ the answer.
 a warning and is sent through the HF router.
 
 **Startup check:** for both HF providers, ChaBo reads `/v1/models` once at
-startup and logs a warning (never blocks) when the model or pinned provider
-isn't live, a `CHAT_MODEL_KWARGS` setting or `reasoning_effort` level isn't
-supported, `MAX_TOKENS` is above the limit, or your endpoint is unreachable.
+startup (waiting at most 5 s per endpoint) and logs a warning, never an error,
+when the model or pinned provider isn't live, a `CHAT_MODEL_KWARGS` setting or
+`reasoning_effort` level isn't supported, `MAX_TOKENS` is above the limit, or
+your endpoint is unreachable.
 
 #### Metadata Filters Setup
 
