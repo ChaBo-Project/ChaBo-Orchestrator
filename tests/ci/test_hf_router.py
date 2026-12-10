@@ -68,19 +68,34 @@ def _patch_models_lookup(monkeypatch, response):
     return calls
 
 
-def test_huggingface_url_as_model_reads_the_served_model_name(monkeypatch):
+def test_huggingface_url_as_model_does_not_look_up_the_name_at_construction(monkeypatch):
     calls = _patch_models_lookup(monkeypatch, {"data": [{"id": "Qwen/Qwen3.8-27B"}]})
     client = LLMClient(provider="huggingface", model="https://ep.example", max_tokens=8,
                        temperature=0.0, auth_config={"api_key": "test-key"})
-    assert calls == [("https://ep.example/v1/models", {"Authorization": "Bearer test-key"})]
+    assert calls == []
     assert client.chat_model.openai_api_base == "https://ep.example/v1"
+    assert client.chat_model.model_name == "tgi"
+
+
+def test_huggingface_url_as_model_gets_the_served_name_from_the_startup_check(monkeypatch):
+    from components.llm import startup_checks
+    calls = _patch_models_lookup(monkeypatch, {"data": [{"id": "unused"}]})
+    monkeypatch.setattr(startup_checks, "_fetch_models",
+                        lambda base_url, api_key: [{"id": "Qwen/Qwen3.8-27B"}])
+    client = LLMClient(provider="huggingface", model="https://ep.example", max_tokens=8,
+                       temperature=0.0, auth_config={"api_key": "test-key"})
+    assert startup_checks.check_llm_client(client) == []
     assert client.chat_model.model_name == "Qwen/Qwen3.8-27B"
 
+    asyncio.run(client._retry_model_discovery())
+    assert calls == []  # the request path does not look it up again
 
-def test_huggingface_url_as_model_falls_back_to_tgi_when_the_endpoint_is_down(monkeypatch, caplog):
+
+def test_huggingface_url_as_model_keeps_tgi_while_the_endpoint_is_down(monkeypatch, caplog):
     _patch_models_lookup(monkeypatch, httpx.ConnectError("asleep"))
     client = LLMClient(provider="huggingface", model="https://ep.example", max_tokens=8,
                        temperature=0.0, auth_config={"api_key": "test-key"})
+    asyncio.run(client._retry_model_discovery())
     assert client.chat_model.model_name == "tgi"
     assert "Could not read the served model name" in caplog.text
 
@@ -187,6 +202,8 @@ def test_legacy_endpoint_rediscovers_model_after_waking(monkeypatch, streaming):
 
     def handler(request):
         requests.append(request)
+        if json.loads(request.content)["model"] != served_model:
+            return httpx.Response(404, json={"error": "model not found"})  # as vLLM does
         return answer_handler(request)
 
     async def run():
@@ -204,8 +221,13 @@ def test_legacy_endpoint_rediscovers_model_after_waking(monkeypatch, streaming):
                     auth_config={"api_key": "test-key"},
                     chat_model_kwargs=_mock_transport(sync, transport),
                 )
-                endpoint_awake = True
                 messages = [("user", "Reply OK")]
+                with pytest.raises(Exception):  # asleep: lookup fails, request too
+                    if streaming:
+                        [chunk async for chunk in client.astream(messages)]
+                    else:
+                        await client.ainvoke(messages)
+                endpoint_awake = True
                 for _ in range(2):
                     if streaming:
                         answer = "".join([chunk async for chunk in client.astream(messages)])
@@ -214,7 +236,7 @@ def test_legacy_endpoint_rediscovers_model_after_waking(monkeypatch, streaming):
                     assert answer == "OK"
 
     asyncio.run(run())
-    assert [json.loads(request.content)["model"] for request in requests] == [served_model] * 2
+    assert [json.loads(request.content)["model"] for request in requests] == ["tgi"] + [served_model] * 2
     assert model_lookups == ["https://ep.example/v1/models"] * 2
 
 

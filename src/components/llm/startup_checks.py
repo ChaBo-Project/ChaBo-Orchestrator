@@ -7,10 +7,11 @@ One short `GET <base_url>/models` per client, compared against its config:
   provider doesn't accept; a reasoning_effort level the model doesn't support;
   max_tokens above the provider's max_completion_tokens.
 - Dedicated endpoint: unreachable (e.g. scaled to zero); MODEL not the served
-  model; max_tokens above max_model_len.
+  model; max_tokens above max_model_len. With `MODEL = <endpoint URL>`, the
+  served name read here is handed to the client, so no second lookup is needed.
 
 Plus a config-only check: INFERENCE_PROVIDER conflicting with a `:provider`
-suffix already in MODEL. Nothing here raises or blocks startup.
+suffix already in MODEL. Nothing here raises; each lookup waits at most TIMEOUT_S.
 
 Each base URL is fetched once per process, however many tasks and profiles use it.
 A `wake_early` endpoint (scale-to-zero) is never contacted: the check would wake it.
@@ -127,6 +128,8 @@ def _effective_token_limit(client) -> int | None:
 
 
 def _endpoint_warnings(client, models: list) -> List[str]:
+    if client._needs_model_discovery and models:
+        client.set_served_model(models[0]["id"])
     served = {m.get("id"): m for m in models}
     model = client.chat_model.model_name
     if model not in served:

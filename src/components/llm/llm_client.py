@@ -296,10 +296,10 @@ class LLMClient:
         if self.endpoint_url:
             url, model = self.endpoint_url, self.model
         elif _is_http_url(self.model):
-            url = self.model
-            served_model = _served_model_name(url, self.auth_config["api_key"])
-            self._needs_model_discovery = served_model is None
-            model = served_model if served_model is not None else "tgi"
+            # The served name is looked up later (startup check or first request), so
+            # building the client never waits on a sleeping endpoint. "tgi" until then.
+            url, model = self.model, "tgi"
+            self._needs_model_discovery = True
         else:
             logger.warning(
                 "provider 'huggingface' with a hosted model ID (%s) is deprecated: use provider "
@@ -406,6 +406,13 @@ class LLMClient:
                 self.task, self.provider, self.model,
             )
 
+    def set_served_model(self, served_model: str) -> None:
+        """Use the model name a `MODEL = <endpoint URL>` endpoint reported it serves."""
+        self.chat_model.model_name = served_model
+        self._needs_model_discovery = False
+        logger.info("LLM served model found: task=%s endpoint=%s model=%s",
+                    self.task, self.model, served_model)
+
     async def _retry_model_discovery(self) -> None:
         if not self._needs_model_discovery:
             return
@@ -414,8 +421,7 @@ class LLMClient:
             _served_model_name, self.model, self.auth_config["api_key"]
         )
         if served_model is not None:
-            self.chat_model.model_name = served_model
-            self._needs_model_discovery = False
+            self.set_served_model(served_model)
 
     async def ainvoke(self, messages: list) -> str:
         """Provider-agnostic LLM call using LangChain (non-streaming)."""
