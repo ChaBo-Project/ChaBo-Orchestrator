@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+from contextlib import aclosing
 from typing import AsyncGenerator, Optional
 from urllib.parse import urlparse
 
@@ -15,6 +16,7 @@ import httpx
 from langchain.chat_models import init_chat_model
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models import BaseChatModel  # for typing
+from langchain_core.runnables import Runnable
 
 from ..utils import get_auth_for_generator
 
@@ -97,6 +99,29 @@ async def _send_wake(url: str, api_key: str):
 STEP_KEY = "chabo_llm_step"
 
 
+class _LookupServedModel(Runnable):
+    """A chain step whose served model name is still unknown (`MODEL = <endpoint URL>`):
+    looks it up right before the step's call. Inside the circuit breaker, so a step whose
+    circuit is open is skipped without the lookup."""
+
+    def __init__(self, inner: Runnable, client: "LLMClient"):
+        self.inner = inner
+        self.client = client
+
+    def invoke(self, input, config=None, **kwargs):
+        raise NotImplementedError("LLM chain steps are called asynchronously only.")
+
+    async def ainvoke(self, input, config=None, **kwargs):
+        await self.client._retry_model_discovery()
+        return await self.inner.ainvoke(input, config, **kwargs)
+
+    async def astream(self, input, config=None, **kwargs):
+        await self.client._retry_model_discovery()
+        async with aclosing(self.inner.astream(input, config, **kwargs)) as stream:
+            async for chunk in stream:
+                yield chunk
+
+
 class _StepTracker(AsyncCallbackHandler):
     """Records which chain step answered and which failed, from LangChain callbacks."""
 
@@ -111,6 +136,10 @@ class _StepTracker(AsyncCallbackHandler):
         self.current = (metadata or {}).get(STEP_KEY) or self.current
 
     async def on_llm_error(self, error, **kwargs):
+        # The consumer stopped reading (client disconnect, output guard, timeout): not a
+        # provider failure, so nothing is recorded and no fallback endpoint is woken.
+        if isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+            return
         if self.current:
             self.failed.append((self.current, type(error).__name__))
             logger.warning("LLM step failed: task=%s step=%s error_type=%s error=%s",
@@ -339,6 +368,8 @@ class LLMClient:
         for client in [self, *self.fallbacks]:
             step = client.chat_model.with_config(metadata={STEP_KEY: client.step_name},
                                                  run_name=client.step_name)
+            if client._needs_model_discovery:
+                step = _LookupServedModel(step, client)
             if self.breakers is not None:
                 from .breaker import BreakerStep
                 step = BreakerStep(step, client.step_name, client.circuit_name, self.breakers,
@@ -428,7 +459,8 @@ class LLMClient:
         llm_started = time.perf_counter()
         runnable, call_kwargs, tracker = self._start()
         try:
-            await self._retry_model_discovery()
+            if tracker is None:  # in a chain, each step looks up its own name
+                await self._retry_model_discovery()
             logger.debug("Calling LLM without streaming")
             response = await runnable.ainvoke(messages, **call_kwargs)
             served = self._served(tracker)
@@ -482,7 +514,8 @@ class LLMClient:
         answer_start = ""
         finish_reason = None
         try:
-            await self._retry_model_discovery()
+            if tracker is None:  # in a chain, each step looks up its own name
+                await self._retry_model_discovery()
             logger.debug("Calling LLM with streaming")
             async for chunk in runnable.astream(messages, **call_kwargs):
                 finish_reason = (chunk.response_metadata or {}).get("finish_reason") or finish_reason
@@ -719,7 +752,12 @@ def build_llm_client(config, task: str) -> "LLMClient":
                 f"got {resolved['azure_endpoint']!r}."
             )
         # Resolve auth eagerly so a misconfigured task provider fails fast at construction.
-        auth_config = get_auth_for_generator(resolved["provider"], api_key_env)
+        try:
+            auth_config = get_auth_for_generator(resolved["provider"], api_key_env)
+        except RuntimeError as e:
+            # Name the task and profile, not the env var (CodeQL flags key-named values).
+            raise RuntimeError(f"LLM config for task '{task}'"
+                               + (f", profile {where}" if where else "") + f": {e}") from e
         logger.info(
             f"LLM client for task '{task}': "
             + (f"profile={profile_name}, " if profile_name else "")

@@ -9,6 +9,8 @@ import json
 
 import httpx
 import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.outputs import ChatResult
 
 import components.llm.breaker as breaker
 import components.llm.llm_client as llm_client
@@ -144,3 +146,91 @@ def test_profile_keys_reach_the_client(_env):
 def test_invalid_wake_settings_fail_at_startup(_env, own, error):
     with pytest.raises(ValueError, match=error):
         build_llm_client(_config(own), "generation")
+
+
+# --- A disconnect is not a failure -------------------------------------------
+
+class _Hangs(BaseChatModel):
+    @property
+    def _llm_type(self):
+        return "hangs"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        raise NotImplementedError
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        await asyncio.sleep(3600)
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        await asyncio.sleep(3600)
+        yield  # pragma: no cover
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_cancelled_call_does_not_wake_the_fallback(wakes, streaming):
+    async def run():
+        common = dict(max_tokens=8, temperature=0.0, streaming=True, task="generation",
+                      auth_config={"api_key": "k"})
+        p1 = LLMClient(provider="huggingface_router", model="m1", profile="p1", **common)
+        own = LLMClient(provider="huggingface", model="m3", profile="own",
+                        endpoint_url="https://own.example", wake_early=True, **common)
+        p1.chat_model = _Hangs()
+        p1.fallbacks, p1.breakers = (own,), breaker.breaker_factory(3, 300)
+        call = p1.astream(QUESTION).__anext__() if streaming else p1.ainvoke(QUESTION)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(call, 0.05)  # e.g. the client disconnected
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert wakes == []
+
+
+# --- Served-name lookup (MODEL = <endpoint URL>) in a chain ------------------
+
+def _lookups(monkeypatch, served):
+    """Stub `<url>/v1/models`: served maps base URL -> name, or None while asleep."""
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        name = served.get(url.removesuffix("/v1/models"))
+        if name is None:
+            raise httpx.ConnectError("asleep")
+        return httpx.Response(200, json={"data": [{"id": name}]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(llm_client.httpx, "get", get)
+    return calls
+
+
+def _run_legacy_chain(primary, fallback, status_by_model, calls=1):
+    requests = []
+
+    async def run():
+        handler = _handler(status_by_model, requests)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as sync:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+                kwargs = {"http_client": sync, "http_async_client": transport, "max_retries": 0}
+                common = dict(max_tokens=8, temperature=0.0, streaming=False, task="generation",
+                              chat_model_kwargs=kwargs, auth_config={"api_key": "k"})
+                p1 = LLMClient(provider="huggingface", model=primary, profile="p1", **common)
+                p2 = LLMClient(provider="huggingface", model=fallback, profile="p2", **common)
+                p1.fallbacks, p1.breakers = (p2,), breaker.breaker_factory(3, 300)
+                return [await p1.ainvoke(QUESTION) for _ in range(calls)]
+
+    return asyncio.run(run()), requests
+
+
+def test_fallback_step_looks_up_its_served_model_name(monkeypatch):
+    _lookups(monkeypatch, {"https://p1.example": None, "https://p2.example": "org/served"})
+    answers, requests = _run_legacy_chain("https://p1.example", "https://p2.example",
+                                          {"tgi": 503})  # vLLM rejects the placeholder
+    assert answers == ["org/served OK"]
+    assert requests[-1][0] == "https://p2.example/v1/chat/completions"
+
+
+def test_open_circuit_skips_the_served_model_lookup(monkeypatch):
+    calls = _lookups(monkeypatch, {"https://p1.example": None, "https://p2.example": "org/served"})
+    answers, _ = _run_legacy_chain("https://p1.example", "https://p2.example", {"tgi": 503},
+                                   calls=4)  # 3 failures open p1's circuit, the 4th skips it
+    assert answers == ["org/served OK"] * 4
+    assert calls.count("https://p1.example/v1/models") == 3

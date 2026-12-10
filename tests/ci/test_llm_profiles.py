@@ -89,6 +89,7 @@ def test_missing_api_key_env_reports_config_setting(monkeypatch):
     with pytest.raises(RuntimeError, match="configured by api_key_env") as error:
         build_llm_client(config, "generation")
 
+    assert "task 'generation', profile [llm.qwen]" in str(error.value)
     assert "NOT_SET_ANYWHERE" not in str(error.value)
 
 
