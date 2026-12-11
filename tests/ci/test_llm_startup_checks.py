@@ -187,3 +187,38 @@ def test_build_llm_client_runs_the_check(monkeypatch, caplog):
     config["generator"] = {"provider": "huggingface_router", "model": "org/unknown"}
     build_llm_client(config, "generation")
     assert "LLM config check for task 'generation': model 'org/unknown' is not offered" in caplog.text
+
+
+# --- Profiles and fallback chains --------------------------------------------
+
+def test_wake_early_endpoint_is_not_contacted(monkeypatch, caplog):
+    _stub(monkeypatch, AssertionError("must not be called"))
+    client = LLMClient(provider="huggingface", model="Qwen/Qwen3.8-27B", max_tokens=8, temperature=0.0,
+                       endpoint_url="https://ep.example", wake_early=True, profile="own",
+                       auth_config={"api_key": "k"})
+    caplog.set_level("INFO")
+    assert startup_checks.check_llm_client(client) == []
+    assert "skipped for task '-', profile 'own': wake_early endpoint is not contacted" in caplog.text
+
+
+def test_chain_fetches_each_base_url_once_and_names_the_profile(monkeypatch, caplog):
+    calls = []
+
+    def fetch(base_url, api_key):
+        calls.append(base_url)
+        return ROUTER_MODELS
+
+    monkeypatch.setattr(startup_checks, "_fetch_models", fetch)
+    monkeypatch.setenv("HF_TOKEN", "k")
+    for var in ("GENERATOR_PROFILE", "GENERATOR_FALLBACK_PROFILES", "QUERY_REWRITE_LLM_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    config = configparser.ConfigParser()
+    config["llm.novita"] = {"provider": "huggingface_router", "model": "Qwen/Qwen3.8-27B:novita"}
+    config["llm.auto"] = {"provider": "huggingface_router", "model": "org/unknown"}
+    config["generator"] = {"profile": "novita", "fallback_profiles": "auto"}
+    config["query_rewriter"] = {"llm_profile": "novita"}
+    build_llm_client(config, "generation")
+    build_llm_client(config, "query_rewrite")
+    assert calls == ["https://router.huggingface.co/v1"]
+    assert ("LLM config check for task 'generation', profile 'auto': model 'org/unknown' "
+            "is not offered") in caplog.text
