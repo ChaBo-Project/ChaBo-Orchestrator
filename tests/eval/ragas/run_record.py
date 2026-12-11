@@ -8,10 +8,7 @@ run_context dict with whatever it actually knows for that run - Mode A (an alrea
 instance) and Mode B (a disposable container with an overridden config) know different
 things, so this module doesn't assume either shape, it just records what it's given.
 
-Known gap: cases.jsonl is meant to also carry duration, the rewritten query, and applied
-filters per case. The /eval-query route doesn't capture those yet (the query rewriter and
-metadata filters aren't surfaced in its response), so they're simply absent from these
-records for now rather than filled with placeholders.
+Per-case duration is not recorded yet.
 """
 import csv
 import hashlib
@@ -24,6 +21,14 @@ from typing import Any, Dict, List
 import pandas as pd
 
 from scoring import METRIC_NAMES
+
+RETRIEVAL_DETAIL_FIELDS = (
+    "query_rewrite",
+    "rewriter_fallback_used",
+    "metadata_filters",
+    "applied_filters",
+    "filters_narrowed",
+)
 
 
 def test_set_hash(path: str, length: int = 12) -> str:
@@ -136,10 +141,12 @@ def write_cases_jsonl(results: List[Dict[str, Any]], path: str) -> None:
 
 
 def write_cases_csv(results: List[Dict[str, Any]], path: str) -> None:
-    """Flat, Excel-friendly view derived from the same results: question/answer/expected
-    answer/status plus one column per metric score. No chunk text - that's cases.jsonl only."""
+    """Excel-friendly case results, with filters serialized as JSON and no chunk text."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fieldnames = ["case_id", "question", "answer", "answer_length", "expected_answer", "status", "error", *METRIC_NAMES]
+    fieldnames = [
+        "case_id", "question", "answer", "answer_length", "expected_answer", "status", "error",
+        *METRIC_NAMES, *RETRIEVAL_DETAIL_FIELDS,
+    ]
 
     with open(path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -147,6 +154,14 @@ def write_cases_csv(results: List[Dict[str, Any]], path: str) -> None:
         for result in results:
             scores = result.get("scores") or {}
             answer = result["answer"]
+            details = {field: result.get(field) for field in RETRIEVAL_DETAIL_FIELDS}
+            rewrite = details["query_rewrite"]
+            if rewrite and rewrite.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")):
+                # Keep model-generated rewrites as text when opening CSV in a spreadsheet.
+                details["query_rewrite"] = "'" + rewrite
+            for field in ("metadata_filters", "applied_filters"):
+                if details[field] is not None:
+                    details[field] = json.dumps(details[field], ensure_ascii=False)
             writer.writerow(
                 {
                     "case_id": result["case_id"],
@@ -157,5 +172,6 @@ def write_cases_csv(results: List[Dict[str, Any]], path: str) -> None:
                     "status": result["status"],
                     "error": result["error"],
                     **{metric: scores.get(metric) for metric in METRIC_NAMES},
+                    **details,
                 }
             )

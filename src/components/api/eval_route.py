@@ -43,6 +43,11 @@ class EvalQueryResponse(BaseModel):
     retrieved_contexts: List[EvalContext] = []
     status: str  # "ok" | "error" | "no_context" | "blocked"
     error: Optional[str] = None
+    query_rewrite: Optional[str] = None
+    rewriter_fallback_used: Optional[bool] = None
+    metadata_filters: Optional[Dict[str, Any]] = None
+    applied_filters: Optional[Dict[str, Any]] = None
+    filters_narrowed: Optional[bool] = None
     # Version of the orchestrator that answered - recorded by the eval CLI with each run.
     instance: EvalInstanceInfo = Field(default_factory=lambda: EvalInstanceInfo(**build_info()))
 
@@ -151,6 +156,16 @@ def build_eval_router(graph, *, key, blocklist=None, blocklist_notice="[response
         else:
             status = "ok"
 
-        return EvalQueryResponse(answer=answer, retrieved_contexts=chunks, status=status, error=error_message)
+        return EvalQueryResponse(
+            answer=answer,
+            retrieved_contexts=chunks,
+            status=status,
+            error=error_message,
+            query_rewrite=final_state.get("query_rewrite"),
+            rewriter_fallback_used=final_state.get("rewriter_fallback_used"),
+            metadata_filters=final_state.get("metadata_filters"),
+            applied_filters=final_state.get("applied_filters"),
+            filters_narrowed=final_state.get("filters_narrowed"),
+        )
 
     return router
