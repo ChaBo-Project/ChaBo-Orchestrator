@@ -106,8 +106,8 @@ class Generator:
     ) -> AsyncGenerator[str, None]:
         """Stream LLM output and record its generation outcome.
 
-        A provider error (already logged by LLMClient) is streamed to the
-        consumer as an "Error: ..." chunk instead of being raised.
+        A provider error (already logged by LLMClient) is re-raised, so callers
+        report it as a failure rather than as answer text.
         """
         mark_generation_outcome("running")
         try:
@@ -123,9 +123,9 @@ class Generator:
             # The consumer closed the stream before it ended.
             mark_generation_outcome("stopped_early")
             raise
-        except Exception as e:
+        except Exception:
             mark_generation_outcome("failed")
-            yield f"Error: {str(e)}"
+            raise
         else:
             mark_generation_outcome("succeeded")
 
