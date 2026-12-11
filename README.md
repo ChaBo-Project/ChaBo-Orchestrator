@@ -74,7 +74,7 @@ gates retrieval on a safe verdict.
 
 > **Guardrails** are two independent, opt-in defenses. The **input guard** classifies the query for prompt-injection/jailbreak and harmful content before retrieval (runs in parallel with rewrite/filter, ≈zero added latency); an unsafe verdict short-circuits to a fixed message. The **output guard** screens the streamed answer against a multilingual blocklist and replaces it with a notice on a hit. Configured under `[input_guard]` / `[output_guard]`.
 
-**Supported LLM Providers:** HuggingFace (Inference Endpoints/serverless, or the HF router via `huggingface_router`), OpenAI, Anthropic, Cohere, Azure OpenAI
+**Supported LLM Providers:** HuggingFace (your own Inference Endpoint or vLLM/TGI server via `huggingface`, hosted models via the HF router with `huggingface_router`), OpenAI, Anthropic, Cohere, Mistral, Azure OpenAI
 
 ## Deployment
 
@@ -105,12 +105,13 @@ reranker_enabled = true
 hybrid_enabled = false
 
 [generator]
-PROVIDER = huggingface
-MODEL = meta-llama/Meta-Llama-3-8B-Instruct
+PROVIDER = huggingface_router
+MODEL = Qwen/Qwen3.8-27B:fastest
 MAX_TOKENS = 1024
 TEMPERATURE = 0.1
-INFERENCE_PROVIDER = ABC
 ORGANIZATION = XYZ
+# Turn reasoning off for faster, cheaper answers (see "LLM providers" below)
+CHAT_MODEL_KWARGS = {"reasoning_effort": "none"}
 CONTEXT_META_FIELDS = filename,project_id,document_source
 TITLE_META_FIELDS = filename,page
 
@@ -139,13 +140,109 @@ collection = your_collection
 A bare hostname is rejected at startup: `gradio_client` would read it as a
 Hugging Face Space ID and fail with a 404.
 
-Hosted chat can opt into `PROVIDER = huggingface_router` using `HF_TOKEN`.
-This uses `https://router.huggingface.co/v1` and avoids the installed Hub SDK's
-provider registry. Set `INFERENCE_PROVIDER = deepinfra` to select that provider,
-or `auto` to let the router choose. A suffix already present in `MODEL` takes
-precedence. Optional `ORGANIZATION` supplies the `X-HF-Bill-To` header.
-Rate-limit (429) and 5xx errors are retried up to 2 times by the OpenAI SDK before failing.
-Existing providers and defaults are unchanged.
+#### LLM providers
+
+Each task's chat model is built with LangChain's
+[`init_chat_model`](https://python.langchain.com/api_reference/langchain/chat_models/langchain.chat_models.base.init_chat_model.html).
+ChaBo adds only the connection settings (key, URL, billing header).
+
+| `PROVIDER` | Use for | Key (env var) |
+|---|---|---|
+| `huggingface_router` | Hosted models via `https://router.huggingface.co/v1` | `HF_TOKEN` |
+| `huggingface` | Your own endpoint: HF Inference Endpoint, vLLM or TGI, via `<url>/v1` | `HF_TOKEN` |
+| `openai`, `azure` | OpenAI, Azure AI Foundry (`AZURE_ENDPOINT`; `endpoint_url` in a profile) | `OPENAI_API_KEY`, `AZURE_API_KEY` |
+| `anthropic`, `cohere`, `mistralai` | Native APIs | `ANTHROPIC_API_KEY`, `COHERE_API_KEY`, `MISTRAL_API_KEY` |
+
+**HF router:** pick the provider after the model name: `Qwen/Qwen3.8-27B:novita`,
+`:fastest` or `:cheapest`. Without a suffix, the router picks and fails over
+automatically; a pinned provider never fails over. `INFERENCE_PROVIDER` still
+works and only adds the suffix. Optional `ORGANIZATION` sets the
+`X-HF-Bill-To` header. Rate-limit (429) and 5xx errors are retried up to 2
+times by the OpenAI SDK before failing.
+
+**Your own endpoint:** set `MODEL` to the served model name and `ENDPOINT_URL`
+to the endpoint (`llm_endpoint_url` in the other sections). vLLM rejects any
+other model name. `MODEL = <endpoint URL>` alone still works: the served name
+is read from `<url>/v1/models` at startup, or on the first request if the
+endpoint is asleep. vLLM is recommended (HF's default
+engine). For reasoning models, keep `--reasoning-parser` in its server
+arguments (HF's default sets it); without it the model's `<think>` text reaches
+the answer.
+
+`PROVIDER = huggingface` with a hosted model ID (no URL) is deprecated: it logs
+a warning and is sent through the HF router.
+
+**Startup check:** for both HF providers, ChaBo reads `/v1/models` once per
+URL at startup (waiting at most 5 s per URL) and logs a warning, never an
+error, when the model or pinned provider isn't live, a `CHAT_MODEL_KWARGS`
+setting or `reasoning_effort` level isn't supported, `MAX_TOKENS` is above the
+limit, or your endpoint is unreachable. Endpoints with `wake_early` are skipped, so a start doesn't wake them.
+
+#### LLM profiles and fallbacks
+
+Instead of repeating provider, model and keys in every task, define each model
+once as a profile and reference it from tasks. Tasks keep their own
+`max_tokens` / `temperature` (and optional `chat_model_kwargs`, merged over the
+profile's). A task with a profile ignores its own provider/model keys; tasks
+without one work as before.
+
+```ini
+[llm.qwen_novita]
+provider = huggingface_router
+model = Qwen/Qwen3.8-27B:novita
+chat_model_kwargs = {"reasoning_effort": "none"}
+
+[llm.qwen_auto]
+provider = huggingface_router
+model = Qwen/Qwen3.8-27B             # no suffix: HF picks the provider
+
+[llm.qwen_own]
+provider = huggingface
+model = Qwen/Qwen3.8-27B
+endpoint_url = https://xxxx.endpoints.huggingface.cloud
+wake_early = true
+scale_up_timeout_s = 120
+
+[generator]
+PROFILE = qwen_novita
+FALLBACK_PROFILES = qwen_auto, qwen_own
+MAX_TOKENS = 1024
+
+[input_guard]
+llm_profile = qwen_novita            # no fallback
+```
+
+| Profile key | Meaning |
+|---|---|
+| `provider`, `model` | Required, as in the provider table above |
+| `endpoint_url` | Azure resource URL (`provider = azure`) or your own HF endpoint |
+| `inference_provider`, `organization` | HF router provider suffix and `X-HF-Bill-To` |
+| `api_key_env` | Env var holding the key (default per provider, e.g. `HF_TOKEN`); lets two Azure resources use different keys |
+| `chat_model_kwargs`, `chat_template_kwargs` | As the task keys of the same name |
+| `wake_early` | Own endpoint that scales to zero: woken in the background as soon as an earlier step of the chain fails |
+| `scale_up_timeout_s` | Sends `X-Scale-Up-Timeout`, so HF holds the request while the endpoint starts instead of returning 503 |
+
+Unknown profile names, unknown keys and typos fail at startup with the section name.
+Environment overrides follow the task keys, e.g. `GENERATOR_PROFILE`,
+`GENERATOR_FALLBACK_PROFILES`, `QUERY_REWRITE_LLM_FALLBACK_PROFILES`.
+
+**Fallbacks** (`FALLBACK_PROFILES` / `llm_fallback_profiles`, any task): when a
+step fails before its first token, the next profile answers that request. An
+error after the answer has started is not retried, so an answer never mixes two
+models. Log lines show `served_by=` and `failed_steps=`. Every step of a chain
+is explicit, so to fall back from a pinned HF provider to the router's own
+choice, add a profile without the suffix (as `qwen_auto` above).
+
+**Circuit breaker:** one failure only falls back for that request. After 3
+consecutive failures a profile is skipped without a request for 5 minutes,
+then one request tests it. Breakers are per profile, shared by all tasks, and
+kept in memory per process.
+
+```ini
+[llm_fallback]
+failure_threshold = 3
+cooldown_s = 300
+```
 
 #### Metadata Filters Setup
 
@@ -271,15 +368,24 @@ Pass API keys as environment variables at runtime:
 | `OPENAI_API_KEY` | If using OpenAI | OpenAI API key |
 | `ANTHROPIC_API_KEY` | If using Anthropic | Anthropic API key |
 | `COHERE_API_KEY` | If using Cohere | Cohere API key |
-| `AZURE_API_KEY` | If using Azure OpenAI | Azure OpenAI API key (shared by all tasks) |
+| `AZURE_API_KEY` | If using Azure OpenAI | Azure OpenAI API key (shared by all tasks; a profile can name another variable with `api_key_env`) |
 | `LOG_LEVEL` | No (default `INFO`) | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
 | `LOG_TO_FILE` | No (default `false`) | `true` also writes per-process and per-request log files to `LOG_DIR` (default: console only). Startup fails if `LOG_DIR` isn't writable |
 | `LOG_DIR` | No (default `logs`) | Log file directory, and the mount point in a container (e.g. `/app/logs`) |
 | `LOG_COLOR` | No (default `auto`) | `auto`, `always` or `never` |
 
-**Azure:** every task using `provider = azure` needs its own endpoint: `[generator] AZURE_ENDPOINT` and `llm_azure_endpoint` in `[metadata_filters]` / `[query_rewriter]` / `[input_guard]` / `[output_guard]` (env: `GENERATOR_AZURE_ENDPOINT`, `FILTER_EXTRACTION_LLM_AZURE_ENDPOINT`, `QUERY_REWRITE_LLM_AZURE_ENDPOINT`, `INPUT_GUARD_LLM_AZURE_ENDPOINT`, `OUTPUT_CLASSIFICATION_LLM_AZURE_ENDPOINT`). It must be a full `https://` URL; ChaBo refuses to start otherwise, to avoid requests (and the Azure key) going to api.openai.com, the OpenAI SDK's default.
+**Azure:** every task using `provider = azure` needs its own endpoint: `[generator] AZURE_ENDPOINT` and `llm_azure_endpoint` in `[metadata_filters]` / `[query_rewriter]` / `[input_guard]` / `[output_guard]` (env: `GENERATOR_AZURE_ENDPOINT`, `FILTER_EXTRACTION_LLM_AZURE_ENDPOINT`, `QUERY_REWRITE_LLM_AZURE_ENDPOINT`, `INPUT_GUARD_LLM_AZURE_ENDPOINT`, `OUTPUT_CLASSIFICATION_LLM_AZURE_ENDPOINT`). In a profile the key is `endpoint_url`. It must be a full `https://` URL; ChaBo refuses to start otherwise, to avoid requests (and the Azure key) going to api.openai.com, the OpenAI SDK's default.
 
-**Reasoning off / chat-template options (optional):** any task can send extra chat-template variables as a JSON object: `[generator] CHAT_TEMPLATE_KWARGS` and `llm_chat_template_kwargs` in the other four sections (env: `GENERATOR_CHAT_TEMPLATE_KWARGS`, `FILTER_EXTRACTION_LLM_CHAT_TEMPLATE_KWARGS`, …). Example: `{"enable_thinking": false}` turns off reasoning on Qwen3-style models, cutting time to first token from ~15 s to ~1 s; reasoning tokens are invisible in the answer but still billed. Supported for `huggingface`, `huggingface_router`, `openai` and `azure` (OpenAI-compatible servers such as the HF router, vLLM or SGLang); other providers fail at startup if it is set. Unset = requests unchanged. Which keys a model accepts depends on its chat template.
+**Model settings and reasoning (optional):** `[generator] CHAT_MODEL_KWARGS` and `llm_chat_model_kwargs` in the other four sections (env: `GENERATOR_CHAT_MODEL_KWARGS`, `FILTER_EXTRACTION_LLM_CHAT_MODEL_KWARGS`, …) take a JSON object of optional settings for the provider's LangChain chat class. These settings are applied last and can override ChaBo's defaults for options such as reasoning effort, temperature, token limits, and timeouts. Select the model with `MODEL` or the task's equivalent model setting. The keys `model` and `model_name` are rejected in this JSON object. Other examples include `{"top_p": 0.9, "seed": 42, "max_retries": 3, "timeout": 60, "extra_body": {"top_k": 20}}`; see the [ChatOpenAI](https://python.langchain.com/api_reference/openai/chat_models/langchain_openai.chat_models.base.ChatOpenAI.html), [ChatAnthropic](https://python.langchain.com/api_reference/anthropic/chat_models/langchain_anthropic.chat_models.ChatAnthropic.html), [ChatCohere](https://python.langchain.com/api_reference/cohere/chat_models/langchain_cohere.chat_models.ChatCohere.html) and [ChatMistralAI](https://python.langchain.com/api_reference/mistralai/chat_models/langchain_mistralai.chat_models.ChatMistralAI.html) references. Reasoning models are slow and costly by default and can return an empty answer when reasoning uses up `MAX_TOKENS` (ChaBo logs a warning). To turn reasoning down:
+
+| Provider | Setting |
+|---|---|
+| `huggingface_router`, `openai`, `azure`, `huggingface` (vLLM) | `{"reasoning_effort": "none"}` (levels depend on the model) |
+| `anthropic` | `{"reasoning_effort": "low"}` or `{"thinking": {...}}` |
+| `mistralai`, or Mistral via `huggingface_router` | `{"reasoning_effort": "low"}` for Mistral Large 4, which always reasons and rejects `none` (the HF router's model list wrongly offers `none`); some Mistral models, e.g. Mistral Medium 3.5, accept `none`. See [Mistral's docs](https://docs.mistral.ai/studio-api/conversations/reasoning/adjustable). |
+| self-hosted vLLM/SGLang | also `CHAT_TEMPLATE_KWARGS = {"enable_thinking": false}` |
+
+`CHAT_TEMPLATE_KWARGS` / `llm_chat_template_kwargs` send chat-template variables in the request body for `huggingface`, `huggingface_router`, `openai` and `azure`; other providers fail at startup if it is set. The HF router now ignores `enable_thinking`, so use `reasoning_effort` there. Whether a server honours a setting depends on the server.
 
 **Source list (optional):** `[generator] SOURCES_DISPLAY` (env: `GENERATOR_SOURCES_DISPLAY`) chooses which sources are listed under the answer: `cited` (default, only the sources the answer cites) or `all_retrieved` (every document given to the model). Each source is labelled with the `[n]` the answer uses for it, gaps included (`- [2] …`, `- [4] …`). `all_retrieved` needs a ChaBo-ChatUI release that reads the number on each source line; older releases label the chips wrongly. Format details: [`docs/api-spec.md`](docs/api-spec.md), "Sources and citation numbers".
 

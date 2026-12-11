@@ -499,20 +499,21 @@ def test_process_exit_marks_logs_and_records_uncaught_exception(
 def _generator_with_fake_model(scenario):
     from components.generator.generator_orchestrator import Generator
     from components.llm.llm_client import LLMClient
+    from langchain_core.messages import AIMessage, AIMessageChunk
 
     class FakeChatModel:
         async def ainvoke(self, messages):
             if scenario == "failure":
                 raise RuntimeError("TEST_PROVIDER_FAILURE")
-            return SimpleNamespace(content="TEST_ANSWER")
+            return AIMessage(content="TEST_ANSWER")
 
         async def astream(self, messages):
-            yield SimpleNamespace(content="FIRST_CHUNK")
+            yield AIMessageChunk(content="FIRST_CHUNK")
             if scenario == "failure":
                 raise RuntimeError("TEST_PROVIDER_FAILURE")
             if scenario == "cancel":
                 raise asyncio.CancelledError()
-            yield SimpleNamespace(content="LAST_CHUNK")
+            yield AIMessageChunk(content="LAST_CHUNK")
 
     # Exercise real inference methods without credentials or network calls.
     client = object.__new__(LLMClient)
