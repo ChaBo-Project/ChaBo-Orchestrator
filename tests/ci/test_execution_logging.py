@@ -499,20 +499,21 @@ def test_process_exit_marks_logs_and_records_uncaught_exception(
 def _generator_with_fake_model(scenario):
     from components.generator.generator_orchestrator import Generator
     from components.llm.llm_client import LLMClient
+    from langchain_core.messages import AIMessage, AIMessageChunk
 
     class FakeChatModel:
         async def ainvoke(self, messages):
             if scenario == "failure":
                 raise RuntimeError("TEST_PROVIDER_FAILURE")
-            return SimpleNamespace(content="TEST_ANSWER")
+            return AIMessage(content="TEST_ANSWER")
 
         async def astream(self, messages):
-            yield SimpleNamespace(content="FIRST_CHUNK")
+            yield AIMessageChunk(content="FIRST_CHUNK")
             if scenario == "failure":
                 raise RuntimeError("TEST_PROVIDER_FAILURE")
             if scenario == "cancel":
                 raise asyncio.CancelledError()
-            yield SimpleNamespace(content="LAST_CHUNK")
+            yield AIMessageChunk(content="LAST_CHUNK")
 
     # Exercise real inference methods without credentials or network calls.
     client = object.__new__(LLMClient)
@@ -548,12 +549,16 @@ def test_generation_outcome_in_request_summary(
         async def generate():
             if streaming:
                 stream = generator.astream([])
-                async for chunk in stream:
-                    output.append(chunk)
-                    if scenario == "stop_early":
-                        # Like an output guard block: stop reading.
-                        await stream.aclose()
-                        break
+                try:
+                    async for chunk in stream:
+                        output.append(chunk)
+                        if scenario == "stop_early":
+                            # Like an output guard block: stop reading.
+                            await stream.aclose()
+                            break
+                except RuntimeError:
+                    # A provider failure is raised, never streamed as answer text.
+                    output.append("HANDLED_FAILURE")
             else:
                 try:
                     output.append(await generator.ainvoke([]))
@@ -588,7 +593,7 @@ def test_generation_outcome_in_request_summary(
         assert "inference_provider=test-provider" in content
         if streaming:
             assert output[0] == "FIRST_CHUNK"
-            assert output[-1] == "Error: TEST_PROVIDER_FAILURE"
+            assert output[-1] == "HANDLED_FAILURE"
             assert "LLM streaming failed: task=generation" in content
     elif scenario == "success":
         assert output == (
@@ -758,7 +763,11 @@ def test_retrieval_outcome_in_request_summary(
     monkeypatch.setattr(retriever_orchestrator, "_acall_hf_endpoint", call_endpoint)
 
     async def app(request_scope, request_receive, send):
-        await retriever._aget_relevant_documents("query")
+        try:
+            await retriever._aget_relevant_documents("query")
+        except retriever_orchestrator.RetrievalError:
+            # retrieve_node handles this and marks retrieval_success=False.
+            assert case in ("embed_fail", "search_fail")
         await ok_app(request_scope, request_receive, send)
 
     run_request(app)
@@ -768,7 +777,8 @@ def test_retrieval_outcome_in_request_summary(
     assert ("Request ended with degraded retrieval:" in content) is warns
     if case == "search_fail":
         assert "Qdrant search failed:" in content
-        assert "No documents retrieved for query" in content
+        # A failed search is not reported as "nothing found".
+        assert "No documents retrieved for query" not in content
 
 
 def test_a_failed_retrieval_is_not_overwritten_by_later_outcomes(isolated_logging):

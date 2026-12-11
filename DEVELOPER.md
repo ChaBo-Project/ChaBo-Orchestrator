@@ -23,6 +23,27 @@ API will be available at `http://localhost:7860`. Interactive docs at `http://lo
 
 > Configuration precedence: **kwargs → env vars → `INSTANCE_CONFIG_DIR/params.override.cfg` → `params.cfg` → hardcoded defaults**
 
+### Dependencies
+
+Each requirements set has two files:
+
+| You edit | Generated lock (installed by Docker, CI, local envs) |
+|---|---|
+| `requirements.in` (app) | `requirements.txt` |
+| `tests/eval/ragas/requirements-eval.in` (RAGAS eval) | `tests/eval/ragas/requirements-eval.txt` |
+
+The `.in` files list only **direct** dependencies, pinned exactly. The `.txt` locks pin everything, transitive dependencies included, with `# via` comments showing why each one is there. Never edit a `.txt` by hand.
+
+To add, remove or upgrade a dependency, edit the `.in` file and regenerate its lock **on Linux with Python 3.11** (the image's platform), then commit both files:
+
+```bash
+pip install -r requirements-dev.txt          # provides pip-compile
+pip-compile --strip-extras requirements.in
+pip-compile --strip-extras tests/eval/ragas/requirements-eval.in
+```
+
+`pip-compile` keeps the existing pins in the lock unless you pass `--upgrade` (all packages) or `--upgrade-package <name>`. Dependabot understands this layout: it updates the `.in` pin and regenerates the lock.
+
 ---
 
 ## Codebase Layers
@@ -112,7 +133,10 @@ src/
     ├── api/                                     # Frontend-agnostic HTTP surface — INFRASTRUCTURE
     │   └── openai_compat.py                    # /v1/chat/completions + /v1/models (OpenAI-compatible), shares consume_stream/process_query_streaming with Chabo-ChatUI
     ├── llm/
-    │   └── llm_client.py                       # LLMClient (provider-agnostic chat model wrapper) + build_llm_client() per-task factory — EXTEND (add a provider here)
+    │   ├── llm_client.py                       # LLMClient (builds each provider's chat class via init_chat_model; CHAT_MODEL_KWARGS pass-through; fallback chain via with_fallbacks, served_by/failed_steps logging, wake_early) + build_llm_client() per-task factory — EXTEND (add a provider here)
+    │   ├── profiles.py                         # [llm.<name>] profile sections: allowed keys, validation
+    │   ├── breaker.py                          # Per-profile circuit breakers for fallback chains (purgatory, [llm_fallback])
+    │   └── startup_checks.py                   # Warn-only /v1/models check for HF router and dedicated endpoints, once per URL, run by build_llm_client()
     ├── guardrails/                              # Input/output safety layer, both opt-in — INFRASTRUCTURE
     │   ├── input_guard.py                      # InputGuardClient — wraps a guard backend in a timeout, fails open
     │   ├── output_guard.py                     # OutputClassificationConfig + StreamingBlocklistFilter (streaming keyword blocklist)
@@ -302,10 +326,11 @@ that's the intended signal to go configure `instance.yaml`, not a bug.
 
 ### Add a new LLM provider
 
-1. Add the LangChain provider import to `llm/llm_client.py`
-2. Add the provider name and initialisation lambda to the `providers` dict in `LLMClient._build_chat_model()`
+1. Add the provider's LangChain package to `requirements.in` and regenerate `requirements.txt`. It must be one that LangChain's `init_chat_model` supports.
+2. Add a branch to `LLMClient._chat_model_args()` in `llm/llm_client.py` that returns the model, the `init_chat_model` provider name and the connection arguments (API key, base URL). Other settings need no code: users pass them through `CHAT_MODEL_KWARGS`.
 3. Add the provider's auth lookup to `get_auth_for_generator()` in `utils.py`
-4. Add any required API key to the env var table in `README.md`
+4. Add the provider and its API key env var to the "LLM providers" table in `README.md`
+5. Profiles and fallback chains need no change: they pass `provider` through to `LLMClient`. If the provider takes a URL, allow `endpoint_url` for it in `_profile_connection()`
 
 ### Add a new graph node
 

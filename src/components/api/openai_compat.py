@@ -129,6 +129,11 @@ def resolve_attachments(request: ChatCompletionRequest, config) -> tuple[Optiona
     return "\n\n".join(chunks), ", ".join(names)
 
 
+class _NonStreamingOpenAIRenderer(MarkdownRenderer):
+    def error(self, message: str) -> str:
+        raise HTTPException(status_code=503, detail="Unable to complete the request.")
+
+
 def build_openai_router(
     compiled_graph,
     *,
@@ -235,11 +240,13 @@ def build_openai_router(
             )
 
         # Non-streaming: same pipeline, same renderer output, collected into one message.
-        renderer = MarkdownRenderer(trailing_flush_delay=0.0)
+        renderer = _NonStreamingOpenAIRenderer(trailing_flush_delay=0.0)
         parts = []
         try:
             async for piece in consume_stream(process_iter, output_filter, classifier, renderer):
                 parts.append(piece)
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error("OpenAI non-streaming request failed: %s", e, exc_info=True)
             raise HTTPException(status_code=500, detail=str(e)) from e
