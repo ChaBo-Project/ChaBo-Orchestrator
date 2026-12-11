@@ -6,9 +6,9 @@
 # --- Eval itself ---
 ragas==0.4.4
 openai==3.3.0                   # judge.py
-pandas==3.1.1
+pandas==3.1.2
 openpyxl==3.1.5                 # not imported; pandas.read_excel engine (testset.py)
-httpx==0.28.1
+httpx==0.29.0
 
 # --- Needed by src/components/utils.py, which judge.py / run_eval.py import ---
 requests==2.34.2

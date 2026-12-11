@@ -1,5 +1,5 @@
 # Tools used only for CI (not by the running application)
 # Install with: pip install -r requirements-dev.txt
-ruff==0.16.1
-pytest==9.0.3
+ruff==0.17.6
+pytest==9.2.0
 pip-tools==7.7.0                # pip-compile: regenerates requirements*.txt from the .in files
