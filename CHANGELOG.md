@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.9.5](https://github.com/ChaBo-Project/ChaBo-Orchestrator/compare/chabo-rag-orchestrator-v0.9.4...chabo-rag-orchestrator-v0.9.5) (2026-12-11)
+
+
+### Features
+
+* add circuit breakers to LLM fallback chains ([341c62c](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/341c62c09845da5e98fc957355a05a9ad346d495))
+* add LLM profiles, fallback chains and circuit breakers ([2f27f42](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/2f27f4231382486d6b984ba1eb77aa69e1b025c0))
+* add named LLM profiles ([4a7a3f8](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/4a7a3f84336e41875020b6d49e109f43af9832f2))
+* add opt-in trusted managed-context adapter ([3447e89](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/3447e896392b5590b9a7e4f925083f343b67a13e))
+* add per-task LLM fallback chains ([fe1d489](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/fe1d489212fd89b1e5112fc2770f7eb22a1c3422))
+* add test-runner, change-reviewer and security-auditor agents ([63b6727](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/63b6727ffa4fbf219db2b9e9eb671b860f1ac066))
+* add test-runner, change-reviewer and security-auditor agents ([#96](https://github.com/ChaBo-Project/ChaBo-Orchestrator/issues/96)) ([62fb0e1](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/62fb0e151b16b8d10e26f1a1fbc5f2f6c14c14b8))
+* build LLM clients with init_chat_model and CHAT_MODEL_KWARGS ([b59f75e](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/b59f75ee63f50719d1cabf709f7d04bffb4d0cae))
+* check each LLM profile once at startup, never waking endpoints ([2bafa6b](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/2bafa6bec073b0951c7cbd1208719d195937d364))
+* control reasoning and pass model settings through CHAT_MODEL_KWARGS ([07f497c](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/07f497c61d3029ebf186abd6eb353dc5f4dea91b))
+* let process_query_streaming return the final graph state ([d7f34bd](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/d7f34bd5c2b6865b5fb2cd5ea8d2bc7965c9dba4))
+* make managed-context limits configurable via [managed_context] ([234f9b4](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/234f9b45c6932a7f5eaeb2cf4ce5a7e4c3a8ad90))
+* make RAGAS eval tool provider-agnostic and self-contained ([840ffba](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/840ffbad0865b9391e29679d99132ba2f519137a))
+* record eval query rewrites and filters ([27763d6](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/27763d6a398dcf8bc81852bd4f3afbd3db202449))
+* record eval query rewrites and filters ([37e3ad3](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/37e3ad329613698e3202468f507955876a2af036))
+* record instance version in RAGAS runs and warn on mismatch ([323cd19](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/323cd194dbd4787882e9c5e769d1bac422a86dfe))
+* record orchestrator version in RAGAS eval runs ([9ee431a](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/9ee431a01a03e8f72dd7fe79ce0515d8c7f8baea))
+* report orchestrator version in /health and /eval-query ([a541ef6](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/a541ef6846949bcffbded4abc9c79754318c8016))
+* support openai, HF router and OpenAI-compatible RAGAS judges ([0e99dd8](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/0e99dd86f64ecf4a4b814dd0eb3e34e4773c8401))
+* wake scale-to-zero endpoints early in a fallback chain ([9900d2d](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/9900d2dba9e65166e985b1660667b0013b86d3d2))
+* warn at startup when an HF LLM config won't take effect ([3e0174e](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/3e0174e69bcc167108b7119cf933e337e1873f24))
+* warn when reasoning empties or leaks into an answer ([5d8244e](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/5d8244e7ad7394ed82a37a4f55aaad2c0ea74bfe))
+
+
+### Bug Fixes
+
+* **auth:** reject non-ASCII managed-context credentials ([0a3bc67](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/0a3bc679cc8ad8d0f59afbad2617cb1daf4d125b))
+* bound managed-context body before buffering and record supplied retrieval outcome ([d4e5fdd](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/d4e5fdd0c03ae4213148bd450b06eae78974103e))
+* check the effective LLM token limit at startup ([821e371](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/821e3715efb4f2b39720ca77019343d83067b775))
+* clarify RAGAS version warnings and health response ([a3cf317](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/a3cf3171abb9df27a1fde37f7ff62fafa0584a01))
+* close provider streams when breaker steps stop early ([c7a52b1](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/c7a52b1a4502bb09033b424b80bf8ec7024ff7cb))
+* config inline comments and gradio Qdrant url scheme ([#50](https://github.com/ChaBo-Project/ChaBo-Orchestrator/issues/50) items 4 and 5) ([0253140](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/0253140763ec8b645550a4a25623114529d75db7))
+* ignore disconnects, look up model names per step, name the profile on a missing key ([c89b139](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/c89b1399bd3a6baf11035d252d32affa55cf0770))
+* ignore NaN RAGAS scores in run averages ([1260009](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/1260009dd78e0d184e4687e3280662da04275565))
+* keep local absolute paths out of RAGAS run records ([de1915f](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/de1915fa27ece0cf87394f312256fdd08a2ed6a4))
+* look up the served model name lazily, never when building a client ([3001bba](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/3001bba8253c31b795eed018e03644cf748c00c0))
+* make RAGAS Mode B runs isolated and fail cleanly ([8af3a47](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/8af3a475d3ee41d0c4cdead6cc415cc00adb0e84))
+* parse export and trailing comments in deploy.env ([26615e1](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/26615e110861cc38363e69e6e3eb615136ec9352))
+* parse RAGAS test set quotes and Excel booleans correctly ([0da9670](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/0da967082874837e3d02a6b73a50308fd93570e1))
+* point Dependabot at tests/eval/ragas and group security updates ([ae1ef12](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/ae1ef120364c8f49d569efca36853b684f8024ef))
+* prevent LLM fallback naming collisions ([6426686](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/6426686414f85320fc0bbfcdcb424eda5f67ed19))
+* private-only reports for security-auditor and explicit preflight for test-runner ([e327fbd](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/e327fbd0c299f7c1d2b0f71988aecbe862b5550d))
+* record mixed RAGAS runs and warn once ([f4fad96](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/f4fad96cceb6f1578b65232d14a5dc4c190d13d0))
+* rediscover the served model after endpoint startup ([181b791](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/181b79125d92ac2e3a0aae3de0278926add3e526))
+* refuse remote plain-http eval endpoints, support private HF Spaces ([aeecf30](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/aeecf30b06a50f2ee1236069ba33ac2ff6ca79d5))
+* report eval answers blocked without a notice ([17c0751](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/17c07512bf706cc6f1cf9f6ea6b7f6649e18c4f8))
+* report generation and retrieval failures as failures, not answers ([e0f6c37](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/e0f6c3708fb6829a021d1c298cb51b58920953a7))
+* report no serving model when all fallback steps fail ([d5f93d2](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/d5f93d22cb6cfb8033230b7b20a2a60cc0e0d253))
+* require credential-free environment for test-runner ([a23d3a6](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/a23d3a67e3b0a0cd471c1745922c77f2632e0e44))
+* return HTTP 503 for non-streaming pipeline failures ([e9497e7](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/e9497e7b6c6b3d32922676c6e6fb37672eff961b))
+* send all Qdrant wrapper inputs in the deployed retrieval test ([8318d47](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/8318d47d400dc5545e453a55a71e5bc41dcf4bfa))
+* send all Qdrant wrapper inputs in the deployed retrieval test ([2619007](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/2619007f5534d469fb88692dcc470280e30fc115))
+* strip inline # comments in config and require a scheme for gradio Qdrant url ([f1d9602](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/f1d9602270343d86d2a7451c4b2b228842441007))
+* use a safe message for missing profile credentials ([d7255b2](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/d7255b2781fadbac9f6f605530309e07c1249ca7))
+* use Gradio 6 token argument for Qdrant client ([7443278](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/74432789a8036529ad3a548d55aaa668746155bc))
+* validate model selection and Azure token limits ([98011fd](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/98011fd092b9e40c537bda1d5a13640b9d60fc9c))
+* validate RAGAS judge connections and eval inputs ([90c1d4f](https://github.com/ChaBo-Project/ChaBo-Orchestrator/commit/90c1d4f64814bad3637a5813c30fda86498bbb7b))
+
 ## [0.9.4](https://github.com/ChaBo-Project/ChaBo-Orchestrator/compare/chabo-rag-orchestrator-v0.9.3...chabo-rag-orchestrator-v0.9.4) (2026-11-10)
 
 
