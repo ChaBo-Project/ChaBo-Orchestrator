@@ -133,7 +133,8 @@ src/
     ├── api/                                     # Frontend-agnostic HTTP surface — INFRASTRUCTURE
     │   └── openai_compat.py                    # /v1/chat/completions + /v1/models (OpenAI-compatible), shares consume_stream/process_query_streaming with Chabo-ChatUI
     ├── llm/
-    │   └── llm_client.py                       # LLMClient (provider-agnostic chat model wrapper) + build_llm_client() per-task factory — EXTEND (add a provider here)
+    │   ├── llm_client.py                       # LLMClient (builds each provider's chat class via init_chat_model; CHAT_MODEL_KWARGS pass-through) + build_llm_client() per-task factory — EXTEND (add a provider here)
+    │   └── startup_checks.py                   # Warn-only /v1/models check for HF router and dedicated endpoints, run by build_llm_client()
     ├── guardrails/                              # Input/output safety layer, both opt-in — INFRASTRUCTURE
     │   ├── input_guard.py                      # InputGuardClient — wraps a guard backend in a timeout, fails open
     │   ├── output_guard.py                     # OutputClassificationConfig + StreamingBlocklistFilter (streaming keyword blocklist)
@@ -323,10 +324,10 @@ that's the intended signal to go configure `instance.yaml`, not a bug.
 
 ### Add a new LLM provider
 
-1. Add the LangChain provider import to `llm/llm_client.py`
-2. Add the provider name and initialisation lambda to the `providers` dict in `LLMClient._build_chat_model()`
+1. Add the provider's LangChain package to `requirements.in` and regenerate `requirements.txt`. It must be one that LangChain's `init_chat_model` supports.
+2. Add a branch to `LLMClient._chat_model_args()` in `llm/llm_client.py` that returns the model, the `init_chat_model` provider name and the connection arguments (API key, base URL). Other settings need no code: users pass them through `CHAT_MODEL_KWARGS`.
 3. Add the provider's auth lookup to `get_auth_for_generator()` in `utils.py`
-4. Add any required API key to the env var table in `README.md`
+4. Add the provider and its API key env var to the "LLM providers" table in `README.md`
 
 ### Add a new graph node
 
