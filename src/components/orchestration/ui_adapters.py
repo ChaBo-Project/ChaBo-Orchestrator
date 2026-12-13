@@ -23,6 +23,7 @@ from .streaming import (
     process_query_streaming,
 )
 from components.guardrails.output_classification import OutputClassificationConfig
+from components.response_language import LanguageSettings
 
 logger = logging.getLogger(__name__)
 
@@ -46,12 +47,16 @@ def _chatui_renderer() -> MarkdownRenderer:
 
 async def chatui_adapter(data, compiled_graph, max_turns: int = 3, max_chars: int = 8000,
                                 blocklist=None, blocklist_notice: str = "[response withheld]",
-                                classification_config: Optional[OutputClassificationConfig] = None):
+                                classification_config: Optional[OutputClassificationConfig] = None,
+                                language_settings: Optional[LanguageSettings] = None):
     """
     ChatUI adapter with structured message support.
 
     Serves both `/chatfed-ui-stream` and `/chatfed-with-file-stream`: a request with no `files`
     behaves exactly like the old text-only adapter, since the file-decoding step is skipped.
+
+    `language` (optional) is the answer language picked in the UI. It is honoured only when
+    `language_settings` lists it (`[api] languages`); otherwise it is ignored.
     """
     logger.debug(f"ChatUI adapter called with data type: {type(data)}")
 
@@ -59,6 +64,9 @@ async def chatui_adapter(data, compiled_graph, max_turns: int = 3, max_chars: in
         text_value = _field(data, 'text', '')
         messages_value = _field(data, 'messages')
         files_value = _field(data, 'files')
+        response_language = (language_settings or LanguageSettings()).resolve(_field(data, 'language'))
+        if response_language is not None:
+            logger.info(f"Answer language: {response_language.code}")
 
         query, conversation_context, user_messages_history = prepare_conversation(
             messages_value, fallback_text=text_value, max_turns=max_turns, max_chars=max_chars
@@ -87,7 +95,8 @@ async def chatui_adapter(data, compiled_graph, max_turns: int = 3, max_chars: in
                 conversation_context=conversation_context,
                 user_messages_history=user_messages_history,
                 file_content=file_content,
-                filename=filename
+                filename=filename,
+                response_language=response_language,
             ),
             output_filter,
             classifier,

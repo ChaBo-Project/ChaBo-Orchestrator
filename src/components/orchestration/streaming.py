@@ -21,6 +21,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from components.utils import build_conversation_context
 from components.guardrails.output_guard import StreamingBlocklistFilter
 from components.guardrails.output_classification import StreamingClassifier, OutputClassificationConfig
+from components.response_language import ResponseLanguage
 from .renderers import BaseRenderer, MarkdownRenderer
 
 logger = logging.getLogger(__name__)
@@ -258,6 +259,7 @@ async def process_query_streaming(
     session_type: str = "chatui",
     supplied_documents=None,
     final_state: Optional[Dict[str, Any]] = None,
+    response_language: Optional[ResponseLanguage] = None,
 ):
     """
     Process a query through the LangGraph workflow with streaming.
@@ -269,6 +271,10 @@ async def process_query_streaming(
     `final_state`: pass an empty dict to have it filled with the graph's final state
     (raw_documents, metadata, guard_blocked, ...), for callers that need more than the
     rendered stream (the eval route). Left as is when the graph fails before any state.
+
+    `response_language`: the answer language the user picked, already checked against
+    `[api] languages` by the caller (see components/response_language.py). None keeps the
+    default: answer in the language of the question.
     """
     initial_state = {
         "query": query,
@@ -280,6 +286,9 @@ async def process_query_streaming(
     }
     if supplied_documents is not None:
         initial_state["supplied_documents"] = supplied_documents
+    if response_language is not None:
+        initial_state["response_language"] = response_language.name
+        initial_state["metadata"]["language"] = response_language.code
 
     # Add file content if present
     if file_content and filename:

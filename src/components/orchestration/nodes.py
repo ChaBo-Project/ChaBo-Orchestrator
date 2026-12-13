@@ -173,6 +173,7 @@ async def generate_node_streaming(state: "GraphState", generator: "Generator", *
             chatui_format=True,
             conversation_context=conversation_context,
             query_interpretation=query_interpretation,
+            response_language=state.get("response_language"),
         ):
             # Track content to calculate metadata (length) at the end
             if event.get("event") == "data":

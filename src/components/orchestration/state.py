@@ -17,6 +17,7 @@ class GraphState(TypedDict, total=False):
     sources: List[Dict[str, str]]
     metadata: Dict[str, Any]
     conversation_context: Optional[str]  # Conversation history for multi-turn
+    response_language: Optional[str]  # English name of the answer language the user picked (see components/response_language.py)
     file_content: Optional[bytes]
     filename: Optional[str]
     file_type: Optional[str]
@@ -48,9 +49,11 @@ class ChatUIInput(BaseModel):
     """Input model for text-only ChatUI requests"""
     messages: Optional[List[Message]] = None
     preprompt: Optional[str] = None
+    language: Optional[str] = None  # answer language picked in the UI; honoured only if in [api] languages
 
 class ChatUIFileInput(BaseModel):
     """Input model for ChatUI requests with file attachments"""
     files: Optional[List[Dict[str, Any]]] = None
     messages: Optional[List[Message]] = None
     preprompt: Optional[str] = None
+    language: Optional[str] = None  # answer language picked in the UI; honoured only if in [api] languages

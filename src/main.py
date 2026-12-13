@@ -29,6 +29,7 @@ from components.orchestration.ui_adapters import chatui_adapter
 from components.orchestration.state import ChatUIInput, ChatUIFileInput
 from components.api import build_eval_router, build_openai_router
 from components.build_info import build_info
+from components.response_language import LanguageSettings
 from components.utils import getconfig, instance_config_dir, load_prompt_overrides
 from components.retriever.filters import FILTER_VALUES, validate_filterable_fields
 from components.rewriter.db_context import DBContext, load_db_context_from_instance
@@ -49,6 +50,8 @@ API_MODEL_NAME = config.get("api", "model_name", fallback="chabo").strip() or "c
 # Non-standard `citations` array on OpenAI-compatible responses
 # (sources are always rendered as markdown in the message body regardless).
 API_CITATIONS = config.getboolean("api", "openai_citations", fallback=True)
+# Answer languages users may pick in the frontend; empty = feature off (see response_language.py).
+LANGUAGE_SETTINGS = LanguageSettings.from_config(config)
 
 # Parse filterable_fields: "field:type,field:type" → {"field": "type"}
 _filterable_fields_raw = config.get("metadata_filters", "filterable_fields", fallback="")
@@ -65,6 +68,9 @@ if FILTERABLE_FIELDS:
     validate_filterable_fields(FILTERABLE_FIELDS)
 
 logger = logging.getLogger(__name__)
+
+if LANGUAGE_SETTINGS.enabled:
+    logger.info(f"Answer language selection enabled: {', '.join(LANGUAGE_SETTINGS.names)}")
 
 _instance_dir = instance_config_dir()
 logger.info(
@@ -296,6 +302,7 @@ app.include_router(
         blocklist_notice=BLOCKLIST_MESSAGE,
         classification_config=output_classification_config,
         include_citations=API_CITATIONS,
+        language_settings=LANGUAGE_SETTINGS,
     )
 )
 logger.info(
@@ -313,9 +320,11 @@ logger.info(
 # Inject compiled_graph and config into the adapter (blocklist=None when the blocklist is disabled).
 # Same underlying adapter for both routes below — file handling is a no-op when `files` is absent.
 text_adapter = partial(chatui_adapter, compiled_graph=compiled_graph, max_turns=MAX_TURNS, max_chars=MAX_CHARS,
-                       blocklist=blocklist, blocklist_notice=BLOCKLIST_MESSAGE, classification_config=output_classification_config)
+                       blocklist=blocklist, blocklist_notice=BLOCKLIST_MESSAGE, classification_config=output_classification_config,
+                       language_settings=LANGUAGE_SETTINGS)
 file_adapter = partial(chatui_adapter, compiled_graph=compiled_graph, max_turns=MAX_TURNS, max_chars=MAX_CHARS,
-                       blocklist=blocklist, blocklist_notice=BLOCKLIST_MESSAGE, classification_config=output_classification_config)
+                       blocklist=blocklist, blocklist_notice=BLOCKLIST_MESSAGE, classification_config=output_classification_config,
+                       language_settings=LANGUAGE_SETTINGS)
 
 # Text-only endpoint
 add_routes(

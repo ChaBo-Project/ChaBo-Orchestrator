@@ -247,3 +247,30 @@ def test_a_turn_with_no_attachment_seeds_no_ingestor_context():
     client, graph = build_client()
     client.post("/v1/chat/completions", json=ONE_TURN)
     assert "ingestor_context" not in graph.last_state
+
+
+# --- answer language ---
+
+def test_a_listed_language_reaches_the_graph_state():
+    from components.response_language import LanguageSettings
+    client, graph = build_client(language_settings=LanguageSettings.parse("en, es"))
+    client.post("/v1/chat/completions", json={**ONE_TURN, "language": "es"})
+    assert graph.last_state["response_language"] == "Spanish"
+    assert graph.last_state["metadata"]["language"] == "es"
+
+
+def test_language_is_ignored_when_the_deployment_lists_no_languages():
+    client, graph = build_client()
+    client.post("/v1/chat/completions", json=ONE_TURN)
+    baseline = graph.last_state
+    client.post("/v1/chat/completions", json={**ONE_TURN, "language": "es"})
+    assert "response_language" not in graph.last_state
+    assert graph.last_state == baseline
+
+
+def test_an_unlisted_language_is_ignored_not_rejected():
+    from components.response_language import LanguageSettings
+    client, graph = build_client(language_settings=LanguageSettings.parse("en, es"))
+    response = client.post("/v1/chat/completions", json={**ONE_TURN, "language": "de"})
+    assert response.status_code == 200
+    assert "response_language" not in graph.last_state
