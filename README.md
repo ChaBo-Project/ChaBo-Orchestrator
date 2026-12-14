@@ -571,7 +571,7 @@ curl -H "X-Health-Token: $HEALTH_API_KEY" http://localhost:7860/health/deep
 | Kind | Components | How |
 |---|---|---|
 | `service` | `qdrant`, `embedding`, `reranker`, guard classifier endpoints | Collection status and point count; one real embedding and rerank call; `GET /v1/models` on guard endpoints |
-| `llm` | `llm.<profile>`, each profile once (`llm.<task>.primary` without profiles) | One real call with `max_tokens = 1` to the profile's API, outside the fallback chain and its circuit breakers. Shows provider, model, the tasks using it and its circuit state. A `wake_early` endpoint is never called: its state comes from the HF Endpoints API (`endpoint_name` profile key), or it is `not_checked` |
+| `llm` | `llm.<profile>`, each profile once (`llm.legacy:<task>` without profiles) | One real call with `max_tokens = 1` to the profile's API, outside the fallback chain and its circuit breakers. Shows provider, model, the tasks using it and its circuit state. A `wake_early` endpoint is never called: its state comes from the HF Endpoints API (`endpoint_name` profile key), or it is `not_checked` |
 | `pipeline` | `pipeline.test_query` (opt-in) | One real question through the RAG pipeline; error when retrieval fails or finds nothing, generation fails, a guard blocks it or the answer is empty |
 | `api` | every answer route this instance exposes | `error` when Qdrant, embedding, every generation profile or the test query fails; other failures (reranker, guards, one fallback) are listed under `failing` |
 

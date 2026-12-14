@@ -95,7 +95,7 @@ def _error(e: BaseException) -> str:
 
 def _llm_name(client) -> str:
     """A profile's name; a task without a profile gets its own entry."""
-    return f"llm.{client.profile}" if client.profile else f"llm.{client.task}.primary"
+    return f"llm.{client.profile}" if client.profile else f"llm.legacy:{client.task}"
 
 
 class HealthChecker:
@@ -213,6 +213,7 @@ class HealthChecker:
             if state not in AVAILABLE_ENDPOINT_STATES:
                 raise RuntimeError(f"endpoint {client.endpoint_name} is {state}")
             return {"checked_via": "endpoints_api", "detail": {"endpoint_state": state}}
+        await client._retry_model_discovery()
         await client.chat_model.bind(max_tokens=self.llm_max_tokens).ainvoke([HumanMessage(PROBE_TEXT)])
         return None
 
@@ -251,8 +252,8 @@ class HealthChecker:
 
     async def _run_test_query(self) -> dict:
         """One question through the pipeline. Its outcome is read from the per-request log
-        state the pipeline records (generation / retrieval outcome), not from the answer
-        text: a failed LLM call reaches the stream as "Error: ..." answer text."""
+        state the pipeline records (generation / retrieval outcome); a failed LLM call
+        arrives as an error event."""
         from .logging_setup import RequestLogState, generation_log_context
         from .orchestration.streaming import process_query_streaming  # imports the graph stack
         state = RequestLogState()

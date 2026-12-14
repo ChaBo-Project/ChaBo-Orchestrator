@@ -37,13 +37,18 @@ class FakeChatModel:
         return "ok"
 
 
+async def _no_discovery():
+    return None
+
+
 def llm(profile, error=None, fallbacks=(), wake_early=False, endpoint_name=None, breakers=None,
         delay=0.0, task="generation"):
     return SimpleNamespace(chat_model=FakeChatModel(error, delay), profile=profile, task=task,
                            step_name=profile or "primary", circuit_name=profile or f"{task}.primary",
                            provider="huggingface_router", model=f"org/{profile}:novita",
                            fallbacks=tuple(fallbacks), wake_early=wake_early, endpoint_name=endpoint_name,
-                           breakers=breakers, auth_config={"api_key": "k"})
+                           breakers=breakers, auth_config={"api_key": "k"},
+                           _retry_model_discovery=_no_discovery)
 
 
 class FakeQdrant:
@@ -174,7 +179,7 @@ def test_shared_profile_is_one_entry_called_once(endpoints):
 
 def test_task_without_profile_gets_its_own_entry(endpoints):
     result = check({"generation": llm(None)})
-    assert component(result, "llm.generation.primary")["status"] == "ok"
+    assert component(result, "llm.legacy:generation")["status"] == "ok"
 
 
 def test_llm_call_uses_tiny_max_tokens(endpoints):
