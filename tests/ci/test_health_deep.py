@@ -362,3 +362,45 @@ def test_settings_defaults_and_overrides():
 def test_invalid_settings_fail(values):
     with pytest.raises(ValueError, match=r"\[health\]"):
         health_settings(_config(**values))
+
+
+# --- route gate ---------------------------------------------------------------------
+
+class RecordingChecker:
+    def __init__(self):
+        self.calls = 0
+
+    async def run(self):
+        self.calls += 1
+        return {"components": []}
+
+
+def get_health(key, token):
+    from fastapi import FastAPI
+    import httpx
+    from components.api import build_health_router
+
+    checker = RecordingChecker()
+
+    async def inner():
+        app = FastAPI()
+        app.include_router(build_health_router(checker, key=key))
+        headers = {"X-Health-Token": token} if token is not None else {}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.get("/health/deep", headers=headers)
+    return asyncio.run(inner()), checker
+
+
+@pytest.mark.parametrize("key,token", [(None, None), (None, "any"), ("", "any"),
+                                       ("health-key", None), ("health-key", "wrong")])
+def test_missing_key_or_wrong_token_is_404_and_never_checks(key, token):
+    response, checker = get_health(key, token)
+    assert response.status_code == 404
+    assert checker.calls == 0
+
+
+def test_right_token_returns_the_result():
+    response, checker = get_health("health-key", "health-key")
+    assert response.status_code == 200
+    assert response.json() == {"components": []}
+    assert checker.calls == 1

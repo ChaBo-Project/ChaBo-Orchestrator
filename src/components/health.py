@@ -18,9 +18,9 @@ Components, each with its own status (ok / error / not_checked / skipped) and la
   (process_query_streaming, the function every answer route uses), proving the pieces
   work together: error when retrieval fails or finds nothing, generation fails, a guard
   blocks it, or the answer is empty. It reads the outcome the pipeline records for
-  request logging, not the answer text: a failed LLM call reaches the answer stream as
-  "Error: ..." text, which the answer routes return with HTTP 200. Real traffic: it
-  costs one answer per check and counts toward circuit breakers like any request.
+  request logging, not the answer text; a failed LLM call arrives as an error event.
+  Real traffic: it costs one answer per check and counts toward circuit breakers like
+  any request.
 - api: each route this instance exposes. Its status comes from what it uses: error when
   Qdrant, embedding, every generation profile or the test query fails (it cannot
   answer); other failures (reranker, guards, a fallback) are listed under `failing`.

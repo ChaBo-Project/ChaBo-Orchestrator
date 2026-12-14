@@ -27,7 +27,7 @@ from components.llm import build_llm_client
 from components.orchestration.workflow import build_workflow
 from components.orchestration.ui_adapters import chatui_adapter
 from components.orchestration.state import ChatUIInput, ChatUIFileInput
-from components.api import build_eval_router, build_openai_router
+from components.api import build_eval_router, build_health_router, build_openai_router
 from components.build_info import build_info
 from components.health import HealthChecker, health_settings
 from components.utils import getconfig, instance_config_dir, load_prompt_overrides
@@ -360,7 +360,7 @@ HEALTH_API_KEY = os.getenv("HEALTH_API_KEY")
 ANSWER_ROUTES = ["/chatfed-ui-stream", "/chatfed-with-file-stream", "/v1/chat/completions"]
 if os.getenv("MANAGED_CONTEXT_KEY"):
     ANSWER_ROUTES.append("/internal/v1/managed-answer")
-if EVAL_API_KEY:
+if os.getenv("EVAL_API_KEY"):
     ANSWER_ROUTES.append("/eval-query")
 health_checker = HealthChecker(
     retriever=retriever_instance,
@@ -381,14 +381,7 @@ health_checker = HealthChecker(
     **health_settings(config),
 )
 
-
-@app.get("/health/deep", include_in_schema=False)
-async def health_deep(x_health_token: Optional[str] = Header(default=None)):
-    if not HEALTH_API_KEY or not x_health_token or not secrets.compare_digest(
-        x_health_token.encode(), HEALTH_API_KEY.encode()
-    ):
-        raise HTTPException(status_code=404)
-    return await health_checker.run()
+app.include_router(build_health_router(health_checker, key=HEALTH_API_KEY))
 
 #----------------------------------------
 
