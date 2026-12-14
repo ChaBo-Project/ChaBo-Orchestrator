@@ -378,6 +378,9 @@ health_checker = HealthChecker(
     hf_token=os.getenv("HF_TOKEN"),
     routes=ANSWER_ROUTES,
     compiled_graph=compiled_graph,
+    blocklist=blocklist,
+    blocklist_notice=BLOCKLIST_MESSAGE,
+    classification_config=output_classification_config,
     **health_settings(config),
 )
 

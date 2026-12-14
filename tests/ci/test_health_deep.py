@@ -7,6 +7,7 @@ are fakes; nothing touches the network.
 import asyncio
 import configparser
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -122,6 +123,32 @@ def test_api_lists_the_services_it_uses(endpoints):
     assert "failing" not in api
 
 
+@pytest.mark.parametrize("response, expected_status, expected_points", [
+    ('{"points_count": 42}', "ok", 42),
+    ('{"error": "Qdrant Error", "message": "Collection not found"}', "error", None),
+    (None, "not_checked", None),
+    (ValueError("Invalid api_name metadata from server"), "error", None),
+])
+def test_gradio_collection_info(endpoints, response, expected_status, expected_points):
+    def predict(**kwargs):
+        if response is None:
+            raise ValueError("Cannot find a function with `api_name`: /collection_info.")
+        if isinstance(response, ValueError):
+            raise response
+        return response
+
+    gradio = retriever()
+    gradio.qdrant_mode = "gradio"
+    gradio._get_qdrant_client = lambda: SimpleNamespace(predict=predict)
+
+    result = check({"generation": llm("p1")}, retriever=gradio)
+    entry = component(result, "qdrant")
+
+    assert entry["status"] == expected_status
+    if expected_points is not None:
+        assert entry["detail"]["points"] == expected_points
+
+
 def test_embedding_down_takes_the_apis_down(endpoints):
     endpoints.failing.add("https://embed")
     result = check({"generation": llm("p1")})
@@ -162,11 +189,15 @@ def test_every_generation_profile_down_takes_the_apis_down(endpoints):
     assert component(check({"generation": gen}), "api/chatfed-ui-stream")["status"] == "error"
 
 
-def test_other_task_profile_down_does_not_touch_the_apis(endpoints):
-    result = check({"generation": llm("p1"),
-                    "query_rewrite": llm("p2", error=RuntimeError("boom"), task="query_rewrite")})
-    assert component(result, "llm.p2")["status"] == "error"
-    assert component(result, "api/chatfed-ui-stream")["status"] == "ok"
+@pytest.mark.parametrize("task", ["input_guard", "output_classification", "query_rewrite", "filter_extraction"])
+def test_failed_non_generation_profile_is_reported_as_nonfatal(endpoints, task):
+    result = check({
+        "generation": llm("p1"),
+        task: llm("p2", error=RuntimeError("boom"), task=task),
+    })
+    api = component(result, "api/chatfed-ui-stream")
+    assert "llm.p2" in api["depends_on"]
+    assert (api["status"], api["failing"]) == ("ok", ["llm.p2"])
 
 
 def test_shared_profile_is_one_entry_called_once(endpoints):
@@ -211,6 +242,49 @@ def test_real_client_sends_one_short_request(endpoints):
     assert len(bodies) == 1 and bodies[0]["max_completion_tokens"] == 1  # ChatOpenAI's name for max_tokens
 
 
+@pytest.mark.parametrize("provider, limit_field", [
+    ("azure", "max_tokens"),
+    ("huggingface_router", "max_completion_tokens"),
+])
+def test_health_probe_sends_only_the_probe_token_limit(provider, limit_field):
+    from openai import AsyncOpenAI
+
+    from components.llm.llm_client import LLMClient
+
+    bodies = []
+
+    def capture_request(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "probe", "object": "chat.completion", "created": 0, "model": "probe",
+            "choices": [{
+                "index": 0, "message": {"role": "assistant", "content": "OK"},
+                "finish_reason": "stop",
+            }],
+        })
+
+    async def probe():
+        url = "https://azure.example.test/v1"
+        client = LLMClient(
+            provider=provider, model="probe", max_tokens=512, temperature=0.0,
+            azure_endpoint=url, auth_config={"api_key": "test-key"}, streaming=False,
+            chat_model_kwargs={"extra_body": {"max_tokens": 512, "max_completion_tokens": 256, "seed": 7}},
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capture_request)) as http:
+            client.chat_model.async_client = AsyncOpenAI(
+                base_url=url, api_key="test-key", http_client=http,
+            ).chat.completions
+            await checker({"generation": client})._llm_call(client)
+        assert client.chat_model.extra_body["max_tokens"] == 512
+        assert client.chat_model.extra_body["max_completion_tokens"] == 256
+
+    asyncio.run(probe())
+
+    assert len(bodies) == 1
+    assert {key: value for key, value in bodies[0].items()
+            if key in {"max_tokens", "max_completion_tokens", "seed"}} == {limit_field: 1, "seed": 7}
+
+
 def test_wake_early_endpoint_is_never_called(endpoints, monkeypatch):
     looked_up = []
     monkeypatch.setattr(health, "_endpoint_state", lambda name, token: looked_up.append(name) or "scaledToZero")
@@ -234,6 +308,41 @@ def test_wake_early_without_endpoint_name_is_not_checked(endpoints):
     result = check({"generation": llm("p1", fallbacks=[own])})
     assert own.chat_model.calls == 0
     assert component(result, "llm.own")["status"] == "not_checked"
+
+
+def test_unchecked_fallback_leaves_api_availability_unknown(endpoints):
+    gen = llm("p1", error=RuntimeError("boom"), fallbacks=[llm("p2", wake_early=True)])
+    result = check({"generation": gen})
+    api = component(result, "api/chatfed-ui-stream")
+    assert (api["status"], api["failing"]) == ("not_checked", ["llm.p1"])
+
+
+@pytest.mark.parametrize("expired, expected_status", [(False, "error"), (True, "ok")])
+def test_generation_circuit_cooldown_controls_api_health(endpoints, monkeypatch, expired, expected_status):
+    monkeypatch.setattr(breaker, "_factories", {})
+    factory = breaker.breaker_factory(1, 300)
+
+    async def probe():
+        circuit = await factory.get_breaker("p2")
+        with pytest.raises(RuntimeError, match="boom"):
+            async with circuit:
+                raise RuntimeError("boom")
+        if expired:
+            from purgatory.domain.model import Context
+
+            await factory.uow.contexts.register(
+                Context("p2", threshold=1, ttl=300, state="opened", opened_at=time.time() - 301)
+            )
+        gen = llm("p1", error=RuntimeError("boom"), breakers=factory, fallbacks=[llm("p2")])
+        result = await checker({"generation": gen}).run()
+        assert (await factory.uow.contexts.get("p2")).state == "opened"
+        return result
+
+    result = asyncio.run(probe())
+    assert component(result, "llm.p2")["status"] == "ok"
+    api = component(result, "api/chatfed-ui-stream")
+    assert api["status"] == expected_status
+    assert api["failing"] == (["llm.p1"] if expired else ["llm.p1", "llm.p2"])
 
 
 def test_circuit_state_shown_and_checks_never_touch_breakers(endpoints, monkeypatch):
@@ -309,6 +418,44 @@ def test_test_query_runs_one_question_through_the_pipeline(endpoints):
     assert api["status"] == "ok" and api["depends_on"][-1] == "pipeline.test_query"
 
 
+def test_test_query_reports_output_blocklist_hit(endpoints):
+    graph = FakeGraph([{"event": "data", "data": "This contains healthblockedword."}])
+    from components.guardrails.output_guard import compile_blocklist
+
+    health = checker(
+        {"generation": llm("p1")},
+        compiled_graph=graph,
+        test_query=True,
+        blocklist=compile_blocklist({"en": ["healthblockedword"]}),
+        blocklist_notice="Answer blocked.",
+    )
+
+    result = asyncio.run(health.run())
+
+    entry = component(result, "pipeline.test_query")
+    assert entry["status"] == "error"
+    assert entry["error"] == "RuntimeError: blocked by output_blocklist"
+
+
+def test_test_query_reports_output_classifier_hit(endpoints, monkeypatch):
+    from test_stream_consumer import FlaggingClassifier
+
+    config = object()
+    classifier = FlaggingClassifier("healthblockedword")
+
+    def build_classifier(received_config):
+        assert received_config is config
+        return classifier
+
+    monkeypatch.setattr("components.orchestration.streaming.make_output_classifier", build_classifier)
+    graph = FakeGraph([{"event": "data", "data": "This contains healthblockedword."}])
+    result = check({"generation": llm("p1")}, compiled_graph=graph, test_query=True,
+                   classification_config=config)
+    entry = component(result, "pipeline.test_query")
+    assert (entry["status"], entry["error"]) == ("error", "RuntimeError: blocked by output guard")
+    assert classifier.closed
+
+
 @pytest.mark.parametrize("graph,error", [
     # The generator streams an LLM failure as answer text and records the outcome.
     (FakeGraph([{"event": "data", "data": "Error: Connection error."}], generation="failed"),
@@ -326,6 +473,24 @@ def test_failed_test_query_takes_the_apis_down(endpoints, graph, error):
     assert (api["status"], api["failing"]) == ("error", ["pipeline.test_query"])
 
 
+@pytest.mark.parametrize("failure", ["retrieval_services", "test_query"])
+def test_managed_answer_excludes_default_corpus_health(endpoints, failure):
+    routes = ["/v1/chat/completions", "/internal/v1/managed-answer"]
+    options = {}
+    if failure == "retrieval_services":
+        endpoints.failing.update({"https://embed", "https://rerank"})
+        options["retriever"] = retriever(qdrant_error=ConnectionError("refused"))
+    else:
+        options.update(compiled_graph=FakeGraph(ANSWERED, retrieval=("failed",)), test_query=True)
+
+    result = check({"generation": llm("p1"), "input_guard": llm("guard", task="input_guard")},
+                   routes=routes, **options)
+    assert component(result, "api/v1/chat/completions")["status"] == "error"
+    managed = component(result, "api/internal/v1/managed-answer")
+    assert (managed["status"], managed["depends_on"]) == ("ok", ["llm.p1", "llm.guard"])
+    assert "failing" not in managed
+
+
 def test_no_test_query_by_default(endpoints):
     graph = FakeGraph(ANSWERED)
     result = check({"generation": llm("p1")}, compiled_graph=graph)
@@ -341,6 +506,42 @@ def test_result_is_cached(endpoints):
     first, second = asyncio.run(twice())
     assert (first["cached"], second["cached"]) == (False, True)
     assert gen.chat_model.calls == 1
+
+
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_overlapping_calls_share_a_probe_with_caching_disabled(endpoints, cancel_first):
+    gen = llm("p1")
+    health = checker({"generation": gen}, cache_s=0)
+
+    async def run_checks():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        invoke = gen.chat_model.ainvoke
+
+        async def hold_probe(messages):
+            started.set()
+            await release.wait()
+            return await invoke(messages)
+
+        gen.chat_model.ainvoke = hold_probe
+        first = asyncio.create_task(health.run())
+        await started.wait()
+        second = asyncio.create_task(health.run())
+        await asyncio.sleep(0)
+        if cancel_first:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        release.set()
+        if not cancel_first:
+            assert (await first)["cached"] is False
+        assert (await second)["cached"] is True
+        assert gen.chat_model.calls == 1
+
+        await health.run()
+        assert gen.chat_model.calls == 2
+
+    asyncio.run(run_checks())
 
 
 def _config(**values):

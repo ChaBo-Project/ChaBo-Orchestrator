@@ -570,13 +570,14 @@ curl -H "X-Health-Token: $HEALTH_API_KEY" http://localhost:7860/health/deep
 
 | Kind | Components | How |
 |---|---|---|
-| `service` | `qdrant`, `embedding`, `reranker`, guard classifier endpoints | Collection status and point count; one real embedding and rerank call; `GET /v1/models` on guard endpoints |
+| `service` | `qdrant`, `embedding`, `reranker`, guard classifier endpoints | Qdrant collection status and point count where available. A Gradio wrapper without `/collection_info` reports `not_checked`. Embedding and reranker make one call each. Guard endpoints use `GET /v1/models`. |
 | `llm` | `llm.<profile>`, each profile once (`llm.legacy:<task>` without profiles) | One real call with `max_tokens = 1` to the profile's API, outside the fallback chain and its circuit breakers. Shows provider, model, the tasks using it and its circuit state. A `wake_early` endpoint is never called: its state comes from the HF Endpoints API (`endpoint_name` profile key), or it is `not_checked` |
 | `pipeline` | `pipeline.test_query` (opt-in) | One real question through the RAG pipeline; error when retrieval fails or finds nothing, generation fails, a guard blocks it or the answer is empty |
-| `api` | every answer route this instance exposes | `error` when Qdrant, embedding, every generation profile or the test query fails; other failures (reranker, guards, one fallback) are listed under `failing` |
+| `api` | every answer route this instance exposes | `error` when a required retrieval or test-query check fails or all generation steps fail or are blocked by a circuit breaker. If an eligible step is unprobed and none passed, generation availability is `not_checked`. Other failures appear under `failing`. The managed-answer route uses supplied documents and excludes the default retrieval checks and test query. |
 
 Every check costs real calls (one short LLM call per profile; with `test_query`, one full
-answer), so results are cached for `[health] cache_s` seconds. Settings are in the
+answer). Overlapping requests share one run even when caching is disabled. Completed
+results are cached for `[health] cache_s` seconds. Settings are in the
 commented `[health]` section of `params.cfg`.
 
 ### Connecting a frontend
