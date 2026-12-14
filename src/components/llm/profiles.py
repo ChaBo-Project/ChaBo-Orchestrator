@@ -29,6 +29,7 @@ PROFILE_FIELDS = {
     "chat_template_kwargs": False,
     "wake_early": False,         # dedicated endpoint that scales to zero: wake it when the chain starts failing
     "scale_up_timeout_s": False, # seconds the HF proxy holds a request while the endpoint wakes
+    "endpoint_name": False,      # <namespace>/<name> of a wake_early HF endpoint: /health/deep reads its state
 }
 
 

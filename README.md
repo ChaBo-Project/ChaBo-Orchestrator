@@ -202,6 +202,7 @@ model = Qwen/Qwen3.8-27B
 endpoint_url = https://xxxx.endpoints.huggingface.cloud
 wake_early = true
 scale_up_timeout_s = 120
+endpoint_name = my-org/qwen-own        # optional: lets /health/deep read its state
 
 [generator]
 PROFILE = qwen_novita
@@ -221,6 +222,7 @@ llm_profile = qwen_novita            # no fallback
 | `chat_model_kwargs`, `chat_template_kwargs` | As the task keys of the same name |
 | `wake_early` | Own endpoint that scales to zero: woken in the background as soon as an earlier step of the chain fails |
 | `scale_up_timeout_s` | Sends `X-Scale-Up-Timeout`, so HF holds the request while the endpoint starts instead of returning 503 |
+| `endpoint_name` | `<namespace>/<name>` of a `wake_early` endpoint; `/health/deep` reads its state through the HF Endpoints API instead of calling it |
 
 Unknown profile names, unknown keys and typos fail at startup with the section name.
 Environment overrides follow the task keys, e.g. `GENERATOR_PROFILE`,
@@ -545,11 +547,38 @@ The `metadata` dict inside `payload` is where filterable fields live (see Metada
 |----------|--------|-------------|
 | `/` | GET | API information |
 | `/health` | GET | Health check; also reports the running `version` and `commit` (`dev`/`unknown` outside a release image) |
+| `/health/deep` | GET | Whether each piece of the instance's infrastructure is serving; only with `HEALTH_API_KEY` set (see below) |
 | `/docs` | GET | Interactive API documentation |
 | `/v1/chat/completions` | POST | OpenAI-compatible chat, streaming or single response |
 | `/v1/models` | GET | OpenAI-compatible model listing (frontend discovery) |
 | `/chatfed-ui-stream` | POST | Text query streaming (LangServe — ChatUI) |
 | `/chatfed-with-file-stream` | POST | File upload + query streaming (LangServe — ChatUI) |
+
+### Deep health check
+
+`/health` only says the process is up. `/health/deep` checks whether each piece of the
+instance's infrastructure is serving, one entry per component, each with its own status
+(`ok`, `error`, `not_checked`, `skipped`), latency and error. There is no overall verdict:
+a dashboard groups the entries.
+
+It is off unless the `HEALTH_API_KEY` env var is set, and returns 404 without the matching
+`X-Health-Token` header:
+
+```bash
+curl -H "X-Health-Token: $HEALTH_API_KEY" http://localhost:7860/health/deep
+```
+
+| Kind | Components | How |
+|---|---|---|
+| `service` | `qdrant`, `embedding`, `reranker`, guard classifier endpoints | Qdrant collection status and point count where available. A Gradio wrapper without `/collection_info` reports `not_checked`. Embedding and reranker make one call each. Guard endpoints use `GET /v1/models`. |
+| `llm` | `llm.<profile>`, each profile once (`llm.legacy:<task>` without profiles) | One real call with `max_tokens = 1` to the profile's API, outside the fallback chain and its circuit breakers. Shows provider, model, the tasks using it and its circuit state. A `wake_early` endpoint is never called: its state comes from the HF Endpoints API (`endpoint_name` profile key), or it is `not_checked` |
+| `pipeline` | `pipeline.test_query` (opt-in) | One real question through the RAG pipeline; error when retrieval fails or finds nothing, generation fails, a guard blocks it or the answer is empty |
+| `api` | every answer route this instance exposes | `error` when a required retrieval or test-query check fails or all generation steps fail or are blocked by a circuit breaker. If an eligible step is unprobed and none passed, generation availability is `not_checked`. Other failures appear under `failing`. The managed-answer route uses supplied documents and excludes the default retrieval checks and test query. |
+
+Every check costs real calls (one short LLM call per profile; with `test_query`, one full
+answer). Overlapping requests share one run even when caching is disabled. Completed
+results are cached for `[health] cache_s` seconds. Settings are in the
+commented `[health]` section of `params.cfg`.
 
 ### Connecting a frontend
 

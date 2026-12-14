@@ -130,6 +130,7 @@ src/
 └── components/
     ├── utils.py                                # Shared: getconfig, get_config_value, build_conversation_context, HTTP helpers (_call_hf_endpoint, _acall_hf_endpoint)
     ├── logging_setup.py                        # Log format, RUN ids, ExecutionLoggingMiddleware, optional log files + retention (LOG_* env) — INFRASTRUCTURE
+    ├── health.py                               # /health/deep: per-component checks (services, each LLM profile, answer routes, optional test query), [health] settings — INFRASTRUCTURE
     ├── api/                                     # Frontend-agnostic HTTP surface — INFRASTRUCTURE
     │   └── openai_compat.py                    # /v1/chat/completions + /v1/models (OpenAI-compatible), shares consume_stream/process_query_streaming with Chabo-ChatUI
     ├── llm/
@@ -427,7 +428,7 @@ the response header. Accepted IDs contain 1–128 ASCII letters, digits,
 dots, underscores or hyphens. Missing, invalid or duplicate headers receive
 a generated ID. Reused IDs still get separate execution directories.
 `/health` (with or without a trailing slash) bypasses request-ID handling and
-request-file creation.
+request-file creation. `/health/deep` does not: each check run is logged like a request.
 
 Request summaries include method, path, HTTP status, elapsed seconds,
 response completion, execution outcome, generation outcome, retrieval

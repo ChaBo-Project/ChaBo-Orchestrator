@@ -27,8 +27,9 @@ from components.llm import build_llm_client
 from components.orchestration.workflow import build_workflow
 from components.orchestration.ui_adapters import chatui_adapter
 from components.orchestration.state import ChatUIInput, ChatUIFileInput
-from components.api import build_eval_router, build_openai_router
+from components.api import build_eval_router, build_health_router, build_openai_router
 from components.build_info import build_info
+from components.health import HealthChecker, health_settings
 from components.utils import getconfig, instance_config_dir, load_prompt_overrides
 from components.retriever.filters import FILTER_VALUES, validate_filterable_fields
 from components.rewriter.db_context import DBContext, load_db_context_from_instance
@@ -140,6 +141,7 @@ INPUT_GUARD_MSG = config.get(
 ).strip()
 
 guard_client = None
+input_guard_client = None
 if INPUT_GUARD_ENABLED:
     if INPUT_GUARD_MODE == "classifier" and not INPUT_GUARD_ENDPOINT:
         raise ValueError("[input_guard] mode=classifier requires endpoint_url to be set.")
@@ -170,6 +172,8 @@ if GUIDELINE_ENFORCEMENT not in ("off", "warn", "block"):
         f"[output_guard] guideline_enforcement must be 'off', 'warn', or 'block', got {GUIDELINE_ENFORCEMENT!r}"
     )
 output_classification_config = None
+classification_endpoint = ""
+output_classification_client = None
 if OUTPUT_CLASSIFICATION_ENABLED:
     if OUTPUT_CLASSIFICATION_MODE == "classifier":
         classification_endpoint = config.get("output_guard", "endpoint_url", fallback="").strip()
@@ -183,10 +187,11 @@ if OUTPUT_CLASSIFICATION_ENABLED:
             hf_token=os.getenv("HF_TOKEN"),
         )
     else:  # llm
+        output_classification_client = build_llm_client(config, "output_classification")
         classification_backend = build_guard_backend(
             "llm",
             block_controversial=OUTPUT_CLASSIFICATION_BLOCK_CTRL,
-            llm_client=build_llm_client(config, "output_classification"),
+            llm_client=output_classification_client,
             prompt_builder=partial(build_output_classification_messages, instance_guidelines=INSTANCE_GUIDELINES),
         )
     output_classification_config = OutputClassificationConfig(
@@ -341,6 +346,45 @@ add_routes(
 
 logger.debug(f"ChatUIInput schema: {ChatUIInput.model_json_schema()}")
 logger.debug(f"ChatUIFileInput schema: {ChatUIFileInput.model_json_schema()}")
+
+#----------------------------------------
+# DEEP HEALTH CHECK (token-gated)
+#----------------------------------------
+# Whether each piece of this instance's infrastructure is serving: every answer route,
+# Qdrant, embedding, reranker, guard endpoints and each LLM profile (see
+# components/health.py). Called by the instance's health cron. Gated by HEALTH_API_KEY:
+# 404 (not 401) when unset or wrong, like /eval-query, and it makes paid LLM calls.
+HEALTH_API_KEY = os.getenv("HEALTH_API_KEY")
+
+# Answer routes that run the RAG pipeline, under the same conditions that enable them above.
+ANSWER_ROUTES = ["/chatfed-ui-stream", "/chatfed-with-file-stream", "/v1/chat/completions"]
+if os.getenv("MANAGED_CONTEXT_KEY"):
+    ANSWER_ROUTES.append("/internal/v1/managed-answer")
+if os.getenv("EVAL_API_KEY"):
+    ANSWER_ROUTES.append("/eval-query")
+health_checker = HealthChecker(
+    retriever=retriever_instance,
+    llm_clients={
+        "generation": generation_client,
+        "filter_extraction": filter_extraction_client,
+        "query_rewrite": query_rewrite_client,
+        "input_guard": input_guard_client,
+        "output_classification": output_classification_client,
+    },
+    guard_endpoints={
+        "input_guard_endpoint": INPUT_GUARD_ENDPOINT if INPUT_GUARD_ENABLED and INPUT_GUARD_MODE == "classifier" else "",
+        "output_guard_endpoint": classification_endpoint,
+    },
+    hf_token=os.getenv("HF_TOKEN"),
+    routes=ANSWER_ROUTES,
+    compiled_graph=compiled_graph,
+    blocklist=blocklist,
+    blocklist_notice=BLOCKLIST_MESSAGE,
+    classification_config=output_classification_config,
+    **health_settings(config),
+)
+
+app.include_router(build_health_router(health_checker, key=HEALTH_API_KEY))
 
 #----------------------------------------
 
