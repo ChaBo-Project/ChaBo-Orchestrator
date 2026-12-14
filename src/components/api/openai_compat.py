@@ -66,7 +66,7 @@ class ChatCompletionRequest(BaseModel):
     #: This turn's attachments: [{"name": "report.pdf", "content": "<extracted text>"}].
     files: Optional[List[Dict[str, Any]]] = None
     #: Answer language, e.g. "es" (ChaBo extension). Only codes in `[api] languages` count.
-    language: Optional[str] = None
+    language: Any = None
 
 
 def extract_text(content: Union[str, List[Dict[str, Any]], None]) -> str:

@@ -49,11 +49,11 @@ class ChatUIInput(BaseModel):
     """Input model for text-only ChatUI requests"""
     messages: Optional[List[Message]] = None
     preprompt: Optional[str] = None
-    language: Optional[str] = None  # answer language picked in the UI; honoured only if in [api] languages
+    language: Any = None  # answer language picked in the UI; honoured only if in [api] languages
 
 class ChatUIFileInput(BaseModel):
     """Input model for ChatUI requests with file attachments"""
     files: Optional[List[Dict[str, Any]]] = None
     messages: Optional[List[Message]] = None
     preprompt: Optional[str] = None
-    language: Optional[str] = None  # answer language picked in the UI; honoured only if in [api] languages
+    language: Any = None  # answer language picked in the UI; honoured only if in [api] languages

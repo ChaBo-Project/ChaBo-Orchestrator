@@ -13,6 +13,7 @@ Covers:
 """
 import configparser
 import json
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -273,4 +274,20 @@ def test_an_unlisted_language_is_ignored_not_rejected():
     client, graph = build_client(language_settings=LanguageSettings.parse("en, es"))
     response = client.post("/v1/chat/completions", json={**ONE_TURN, "language": "de"})
     assert response.status_code == 200
+    assert "response_language" not in graph.last_state
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("language", [[], {"code": "es"}, 123])
+def test_openai_ignores_non_string_language(stream, language):
+    from components.response_language import LanguageSettings
+
+    client, graph = build_client(language_settings=LanguageSettings.parse("en, es"))
+    response = client.post(
+        "/v1/chat/completions",
+        json={**ONE_TURN, "stream": stream, "language": language},
+    )
+
+    assert response.status_code == 200
+    assert graph.last_state is not None
     assert "response_language" not in graph.last_state

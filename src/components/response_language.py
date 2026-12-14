@@ -160,6 +160,9 @@ class LanguageSettings:
             logger.warning("Ignoring language: value too long (%s chars)", len(value))
             return None
         code = normalize_code(value)
+        if not _CODE_RE.fullmatch(code):
+            logger.warning("Ignoring language: invalid language code")
+            return None
         if code in self.names:
             return ResponseLanguage(code=code, name=self.names[code])
         base = code.split("-")[0]
@@ -167,6 +170,6 @@ class LanguageSettings:
             return ResponseLanguage(code=base, name=self.names[base])
         logger.warning(
             "Ignoring language %r: not in [api] languages (%s)",
-            value if _CODE_RE.match(code) else "<invalid>", ", ".join(self.names),
+            code, ", ".join(self.names),
         )
         return None
