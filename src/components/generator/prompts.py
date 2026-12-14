@@ -104,6 +104,29 @@ QUERY_INTERPRETATION_NOTE = (
 # Repeated as the last line of the prompt to keep the answer in the query's language.
 LANGUAGE_NUDGE = "Answer in the same language as the USER QUESTION above."
 
+# The BASE_PROMPT line that sets the answer language. When the user picked a language in
+# the frontend (`response_language`, see components/response_language.py), build_messages
+# swaps it for language_rule() and closes with language_nudge() instead of LANGUAGE_NUDGE.
+LANGUAGE_MATCHING_RULE = "- Language matching: Respond in the same language as the user's query."
+
+# QUERY_INTERPRETATION_NOTE without "and language", used when the answer language is fixed.
+QUERY_INTERPRETATION_NOTE_FIXED_LANGUAGE = QUERY_INTERPRETATION_NOTE.replace(
+    "keeping its intent, scope and language.", "keeping its intent and scope."
+)
+
+
+def language_rule(language_name: str) -> str:
+    """System-prompt rule for an answer language chosen by the user."""
+    return (
+        f"- Response language: Always respond in {language_name}, even if the user's query, "
+        "the conversation history or the context is in another language."
+    )
+
+
+def language_nudge(language_name: str) -> str:
+    """Last line of the user message for an answer language chosen by the user."""
+    return f"Answer in {language_name}, even if the USER QUESTION is in another language."
+
 
 def load_instance_guidelines() -> str:
     """
@@ -342,7 +365,8 @@ def build_query_rewrite_messages(
 
 
 def build_messages(system_prompt: str, question: str, context: str, conversation_context: str = None,
-                   query_interpretation: str = None, instance_user_instructions: str = "") -> list:
+                   query_interpretation: str = None, instance_user_instructions: str = "",
+                   response_language: str = None) -> list:
     """
     Build messages for LLM call with optional conversation history.
 
@@ -354,23 +378,32 @@ def build_messages(system_prompt: str, question: str, context: str, conversation
         query_interpretation: Optional rewritten query (see QUERY_INTERPRETATION_NOTE)
         instance_user_instructions: Optional per-deployment instructions placed after the
             question and before LANGUAGE_NUDGE (see load_instance_user_instructions)
+        response_language: Optional English name of the answer language the user picked
+            (resolved server-side, see components/response_language.py). None keeps the
+            default rule: answer in the language of the question.
 
     Returns:
         List of LangChain messages
     """
     system_content = system_prompt
+    interpretation_note = QUERY_INTERPRETATION_NOTE
+    closing_line = LANGUAGE_NUDGE
+    if response_language:
+        system_content = system_content.replace(LANGUAGE_MATCHING_RULE, language_rule(response_language))
+        interpretation_note = QUERY_INTERPRETATION_NOTE_FIXED_LANGUAGE
+        closing_line = language_nudge(response_language)
 
     blocks = []
     if conversation_context:
         blocks.append(f"### CONVERSATION HISTORY\n{conversation_context}")
     blocks.append(f"### CONTEXT\n{context}")
     if query_interpretation:
-        blocks.append(f"### QUESTION INTERPRETATION\n{QUERY_INTERPRETATION_NOTE}\n{query_interpretation}")
+        blocks.append(f"### QUESTION INTERPRETATION\n{interpretation_note}\n{query_interpretation}")
     blocks.append(f"### USER QUESTION\n{question}")
     if instance_user_instructions and instance_user_instructions.strip():
         blocks.append(f"{INSTANCE_USER_INSTRUCTIONS_HEADER}\n{instance_user_instructions.strip()}")
     # Kept last: the framework-owned language rule always closes the prompt.
-    blocks.append(LANGUAGE_NUDGE)
+    blocks.append(closing_line)
     user_content = "\n\n".join(blocks)
 
     return [SystemMessage(content=system_content), HumanMessage(content=user_content)]

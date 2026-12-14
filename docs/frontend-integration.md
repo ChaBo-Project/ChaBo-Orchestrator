@@ -28,8 +28,11 @@ Deviations from OpenAI's API:
 - Sampling parameters (`temperature`, `top_p`, `max_tokens`, …) are ignored.
 - `usage` is omitted. Token accounting isn't available uniformly across inference providers
 - Client-supplied `system` message is ignored. The system prompt is set in Chabo `prompts.py`
-- 1 non-standard request field carries attachments, since no chat protocol does:
+- 2 non-standard request fields, since no chat protocol has them:
    - `files`: `[{"name": ..., "content": "<extracted text>"}]` — see below
+   - `language`: the answer language the user picked, e.g. `"es"`. Honoured only when the
+     deployment lists it in `[api] languages`, otherwise ignored. See `docs/api-spec.md`,
+     "Answer language".
 - Responses may carry a top-level `citations` array (Perplexity-style). Sources are always *also*
   rendered as markdown in the message body, one `- [n] [title](uri)` line each, where `n` is
   the `[n]` the answer uses. The array is positional (`citations[n - 1]` is source `n`, gaps
@@ -128,6 +131,12 @@ therefore need a ChatUI release that reads the number from each source line:
 
 Single `[n]` and adjacent `[1][3]` citations are labelled correctly by any ChatUI release, so
 for answers that avoid grouped citations the two releases can still be deployed independently.
+
+**Answer language in ChatUI.** A ChatUI release with a language switcher sends the user's
+choice as `input.language` on both LangServe routes. The Orchestrator honours it only for
+codes listed in `[api] languages`; list the same codes in both configs. Either side can be
+deployed first: an Orchestrator without this feature ignores the extra field, and without a
+`language` field the Orchestrator behaves as before.
 
 ## Adding another frontend
 

@@ -57,6 +57,7 @@ answers is fixed per task in `params.cfg` and cannot be selected by a client.
 | `model` | `string` | — | Echoed back. Falls back to `[api] model_name`. |
 | `stream` | `bool` | — | Default `false`. `true` → SSE. |
 | `files` | `[{name, content}]` | — | **Non-standard.** This turn's attachments as already-extracted **text**. |
+| `language` | `string` | — | **Non-standard.** Answer language picked by the user, ISO 639-1 (`"es"`, region allowed: `"es-419"`). See *Answer language* below. |
 
 Unknown fields are accepted and ignored.
 
@@ -141,13 +142,14 @@ whose `data` is a JSON-encoded string chunk, ending in `event: end`.
 
 ```json
 {"input": {"messages": [{"role":"user","content":"…","id":"optional"}],
-           "preprompt": null}}
+           "preprompt": null, "language": "es"}}
 ```
 
 | Field | Type | Notes |
 |---|---|---|
 | `messages` | `[{role, content, id?}]` | `role` ∈ `user` \| `assistant` \| `system` |
 | `preprompt` | `string?` | Accepted, unused |
+| `language` | `string?` | Answer language picked in the UI. See *Answer language* below |
 
 ### `/chatfed-with-file-stream` — text + upload
 
@@ -159,7 +161,7 @@ whose `data` is a JSON-encoded string chunk, ending in `event: end`.
 | Field | Type | Notes |
 |---|---|---|
 | `files` | `[{name, type, content}]` | Only the **first** entry is used; `type` must be `"base64"` |
-| `messages`, `preprompt` | as above | |
+| `messages`, `preprompt`, `language` | as above | |
 
 Unlike the OpenAI surface, this route accepts the **raw file** and parses it server-side
 (PDF via PyPDF2, DOCX via python-docx, `.txt`/`.md` as-is). A decode failure yields
@@ -201,10 +203,22 @@ that number:
 **Citations.** Sources are always rendered as markdown in the message body — the only form
 that works in every frontend. The OpenAI `citations` array is strictly additive.
 
+**Answer language** (both surfaces, off by default). By default the answer follows the
+language of the question. A deployment can let users pick the answer language: it lists
+the codes in `[api] languages` (e.g. `en, es`), and a request sends one of them as
+`language`. The answer is then written in that language, also when the question is in
+another one. Matching ignores case and `_`/`-`, and a region falls back to its base
+language (`es-419` → `es`) unless the region itself is listed. A value that is not listed,
+malformed or sent while the list is empty is ignored (logged, no error) and the default
+applies. The prompt only ever contains the language's English name from the server's own
+table (or a `code:Name` entry in the config), never the client's string. Only the
+generated answer changes language: guard notices, the filter footnote and the `**Sources:**`
+marker stay as configured.
+
 **Statelessness.** No sessions, no stored documents. Every request carries its own history
 and attachments.
 
-**Configuration** (`params.cfg`): `[api] model_name`, `[api] openai_citations`,
+**Configuration** (`params.cfg`): `[api] model_name`, `[api] openai_citations`, `[api] languages`,
 `[conversation_history] MAX_TURNS`/`MAX_CHARS`, `[ingestor] max_chunks`/`chunk_size`,
 `[input_guard]`, `[output_guard]`. Env var `TRAILING_FLUSH_DELAY` (default `0.05`) affects
 the LangServe path only.

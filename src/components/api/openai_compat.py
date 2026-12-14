@@ -14,6 +14,8 @@ Deviations from OpenAI's API:
    - Raw-file processing still exists on the Chabo-ChatUI route.
 - Responses may carry a top-level `citations` array (Perplexity-style). Sources are always *also*
   rendered as markdown in the message body.
+- `language` (optional, top level) asks for the answer in that language, e.g. "es". Honoured
+  only when listed in `[api] languages`; otherwise ignored.
 """
 import logging
 import time
@@ -27,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from components.guardrails.output_classification import OutputClassificationConfig
 from components.ingestor.ingestor import process_text
 from components.orchestration.renderers import MarkdownRenderer, OpenAIChunkRenderer
+from components.response_language import LanguageSettings
 from components.orchestration.streaming import (
     consume_stream,
     make_output_classifier,
@@ -62,6 +65,8 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     #: This turn's attachments: [{"name": "report.pdf", "content": "<extracted text>"}].
     files: Optional[List[Dict[str, Any]]] = None
+    #: Answer language, e.g. "es" (ChaBo extension). Only codes in `[api] languages` count.
+    language: Any = None
 
 
 def extract_text(content: Union[str, List[Dict[str, Any]], None]) -> str:
@@ -145,6 +150,7 @@ def build_openai_router(
     blocklist_notice: str = "[response withheld]",
     classification_config: Optional[OutputClassificationConfig] = None,
     include_citations: bool = True,
+    language_settings: Optional[LanguageSettings] = None,
 ) -> APIRouter:
     """
     Build the OpenAI-compatible router.
@@ -153,6 +159,7 @@ def build_openai_router(
     the route handlers stay free of module-level state.
     """
     router = APIRouter(prefix="/v1", tags=["openai"])
+    language_settings = language_settings or LanguageSettings()
 
     def _run_pipeline(request: ChatCompletionRequest):
         """Common request unpacking -> the internal event stream for this turn."""
@@ -170,6 +177,9 @@ def build_openai_router(
             raise HTTPException(status_code=400, detail="No user message found in `messages`.")
 
         ingestor_context, filename = resolve_attachments(request, config)
+        response_language = language_settings.resolve(request.language)
+        if response_language is not None:
+            logger.info("Answer language: %s", response_language.code)
 
         return process_query_streaming(
             compiled_graph=compiled_graph,
@@ -180,6 +190,7 @@ def build_openai_router(
             filename=filename,
             ingestor_context=ingestor_context,
             session_type="openai",
+            response_language=response_language,
         )
 
     @router.get("/models")
