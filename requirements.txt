@@ -27,6 +27,7 @@ certifi==2026.11.20
     #   httpx
     #   langchain-core
     #   langchain-openai
+    #   qdrant-client
     #   requests
 charset-normalizer==3.5.3
     # via requests
@@ -40,14 +41,14 @@ distro==1.9.0
     # via langsmith
 docstring-parser==0.18.0
     # via anthropic
-fastapi==0.165.0
+fastapi==0.168.4
     # via
     #   -r requirements.in
     #   langserve
     #   sse-starlette
 fastavro==1.13.1
     # via cohere
-fastembed==0.9.1
+fastembed==0.10.0
     # via -r requirements.in
 filelock==4.3.1
     # via huggingface-hub
@@ -78,7 +79,7 @@ httpcore2==2.16.2
     # via httpx2
 httptools==0.9.0
     # via uvicorn
-httpx==0.28.1
+httpx==0.29.0
     # via
     #   -r requirements.in
     #   cohere
@@ -117,14 +118,16 @@ jiter==0.19.0
 jsonpatch==1.48
     # via langchain-core
 jsonpointer==3.12
-    # via jsonpatch
-langchain==1.5.2
+    # via
+    #   jsonpatch
+    #   langchain-core
+langchain==1.5.3
     # via -r requirements.in
-langchain-anthropic==1.7.12
+langchain-anthropic==1.7.13
     # via -r requirements.in
 langchain-cohere==0.6.0
     # via -r requirements.in
-langchain-core==1.8.4
+langchain-core==1.9.6
     # via
     #   -r requirements.in
     #   langchain
@@ -141,9 +144,9 @@ langchain-core==1.8.4
     #   langserve
 langchain-huggingface==1.3.0
     # via -r requirements.in
-langchain-mistralai==1.2.0
+langchain-mistralai==1.2.1
     # via -r requirements.in
-langchain-openai==1.8.5
+langchain-openai==1.8.11
     # via -r requirements.in
 langchain-protocol==0.0.22
     # via
@@ -151,26 +154,30 @@ langchain-protocol==0.0.22
     #   langgraph-sdk
 langchain-text-splitters==1.2.0
     # via -r requirements.in
-langgraph==1.2.24
+langgraph==1.3.5
     # via
     #   -r requirements.in
     #   langchain
-langgraph-checkpoint==4.3.2
+langgraph-checkpoint==4.4.2
     # via
     #   langgraph
     #   langgraph-prebuilt
-langgraph-prebuilt==1.1.3
+langgraph-prebuilt==1.2.0
     # via langgraph
-langgraph-sdk==0.4.14
+langgraph-sdk==0.4.17
     # via langgraph
 langserve==0.3.3
     # via -r requirements.in
-langsmith==0.16.2
+langsmith==0.18.3
     # via langchain-core
 loguru==0.7.3
     # via fastembed
 lxml==6.1.3
     # via python-docx
+meteorjson==3.13.0
+    # via
+    #   langgraph-sdk
+    #   langsmith
 mmh3==5.3.1
     # via fastembed
 numpy==2.4.6
@@ -181,17 +188,14 @@ numpy==2.4.6
     #   qdrant-client
 onnxruntime==1.32.0
     # via fastembed
-openai==3.59.0
+openai==3.74.1
     # via langchain-openai
 opentelemetry-api==1.45.2
     # via
     #   anthropic
     #   fastapi
 orjson==3.13.0
-    # via
-    #   langgraph-sdk
-    #   langserve
-    #   langsmith
+    # via langserve
 ormsgpack==1.13.1
     # via langgraph-checkpoint
 packaging==26.4
@@ -201,7 +205,7 @@ packaging==26.4
     #   langchain-core
     #   langsmith
     #   onnxruntime
-pandas==3.1.1
+pandas==3.1.2
     # via -r requirements.in
 pillow==13.0.0
     # via fastembed
@@ -247,15 +251,15 @@ python-dotenv==1.2.4
     # via
     #   -r requirements.in
     #   uvicorn
-python-multipart==0.0.34
+python-multipart==0.0.37
     # via -r requirements.in
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements.in
     #   huggingface-hub
     #   langchain-core
     #   uvicorn
-qdrant-client==1.20.0
+qdrant-client==1.21.0
     # via -r requirements.in
 regex==2026.11.24
     # via tiktoken
@@ -338,7 +342,7 @@ uuid-utils==0.19.0
     # via
     #   langchain-core
     #   langsmith
-uvicorn==0.54.0
+uvicorn==0.58.0
     # via
     #   -r requirements.in
     #   sse-starlette
